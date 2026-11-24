@@ -40,7 +40,7 @@ def run(T_transition=8.0, LEAN_FRAC=0.70, hold_after_liftoff=0.4, T_descend=4.0,
         ankle_r_scale=0.0003, orient_q_scale=50.0, swing_r_scale=0.3,
         duration_s=25.0, verbose=False, tag="",
         eq_path="best_one_leg_qpos_current_gn.npy", use_hold_gain=True,
-        descend_trigger_s=None, target_scale=1.0):
+        descend_trigger_s=None, target_scale=1.0, vy_q_scale=1.0):
     model = build_model()
     nv, nu = model.nv, model.nu
     n_sub = round(0.01 / model.opt.timestep)
@@ -107,6 +107,9 @@ def run(T_transition=8.0, LEAN_FRAC=0.70, hold_after_liftoff=0.4, T_descend=4.0,
         return c
 
     Q, R = common.build_cost_two_leg(model)
+    Q[nv + 1, nv + 1] *= vy_q_scale  # 좌우(y) 선속도 비용 증폭 - 사용자가
+    # 뷰어로 직접 보고 지적한 "너무 힘차게 들어서 왼쪽으로 넘어진다" 현상의
+    # 원인 진단: 실제 이륙 전부터 vy가 계속 쌓이다 접촉 소실 순간 폭발한다.
     ctrl_limits = np.array([math.radians(30.0)] * nu)
     for jname in ["hip_R", "hip_L", "knee_R", "knee_L"]:
         aid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"act_{jname}")
@@ -254,8 +257,10 @@ def run(T_transition=8.0, LEAN_FRAC=0.70, hold_after_liftoff=0.4, T_descend=4.0,
         fz_R = foot_fz(model, data, foot_R_id)
         if verbose and tick % 10 == 0:
             fz_L = foot_fz(model, data, foot_L_id)
+            pelvis_y = data.qpos[1]
+            qx = data.qpos[4]  # 부호 있는 롤(좌우 기울기) 근사
             print(f"  [{tag}] t={data.time:5.2f} phase={phase:8s} tilt={tilt:6.2f} "
-                  f"fz_빨강={fz_R:7.1f} fz_파랑={fz_L:7.1f}")
+                  f"pelvis_y={pelvis_y:+.3f} qx={qx:+.4f} fz_빨강={fz_R:7.1f} fz_파랑={fz_L:7.1f}")
         if tilt > 55 and fell_t is None:
             fell_t = data.time
             if verbose:
