@@ -12,9 +12,17 @@ tvlqr_step_return.py(step-recovery 브랜치)의 전체 사이클을 뷰어로
 복귀" 단계 자체엔 도달하지만, 그 시점에 tilt가 이미 14~22도라
 K0(±3~4도 범위)가 못 버티고 결국 다시 쓰러진다 - 아직 미해결.
 
+**사용자가 뷰어로 직접 보고 "너무 힘차게 들어서 왼쪽으로 넘어진다"고
+지적한 걸 확인하려고 pelvis_y(왼쪽=양수)와 vy(좌우 속도)를 콘솔에
+실시간으로 찍는다.** 실제 이륙(약 t=2.4s) 훨씬 전인 t=0.1s부터
+vy가 계속 쌓이다가, 이륙 순간 0.1대에서 0.8대로 폭발하는 걸 직접
+볼 수 있다. `VY_Q_SCALE`을 1.0(원본, 문제 그대로)과 50.0(완화 시도
+- 들기만 떼놓고 보면 꽤 좋아지지만 전체 사이클에선 효과가 작음)으로
+바꿔가며 비교해볼 것.
+
 실행: python view_step_return.py
 창을 닫으면 종료. 콘솔에 이륙/내리기 시작/착지/복귀전환/쓰러짐
-시점이 전부 출력된다.
+시점과 매 0.3초마다 pelvis_y/vy가 출력된다.
 """
 import math
 import time
@@ -42,6 +50,7 @@ SWING_R_SCALE = 0.3
 TARGET_SCALE = 1.0
 USE_HOLD_GAIN = False
 HOLD_AFTER_LIFTOFF = 0.4
+VY_Q_SCALE = 1.0  # 1.0=원본(문제 그대로), 50.0=완화 시도 - 좌우 선속도 비용 증폭
 
 
 def build_model():
@@ -120,6 +129,7 @@ def main():
         return c
 
     Q, R = common.build_cost_two_leg(model)
+    Q[nv + 1, nv + 1] *= VY_Q_SCALE
     ctrl_limits = np.array([math.radians(30.0)] * nu)
     for jname in ["hip_R", "hip_L", "knee_R", "knee_L"]:
         aid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"act_{jname}")
@@ -278,7 +288,10 @@ def main():
                     print(f"  >>> 쓰러짐! t={state['fell_t']:.3f}")
             if data.time - state["last_print"] >= 0.3:
                 state["last_print"] = data.time
-                print(f"  t={data.time:6.2f}s phase={state['phase']:8s} tilt={tilt:5.2f} fz_빨강={fz_R:7.1f}")
+                pelvis_y = data.qpos[1]
+                vy = data.qvel[1]
+                print(f"  t={data.time:6.2f}s phase={state['phase']:8s} tilt={tilt:5.2f} "
+                      f"pelvis_y={pelvis_y:+.3f} vy={vy:+.3f} fz_빨강={fz_R:7.1f}")
 
 
 if __name__ == "__main__":
