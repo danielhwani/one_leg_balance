@@ -1,0 +1,682 @@
+"""ilqr_step_return.py
+-----------------------
+선형 피드백(고정 K0, 손으로 디자인한 웨이포인트 + TV-LQR)로는 "들고
+다시 내려놓기"가 이륙후 ~1~1.4초 천장에서 반복적으로 막혔다(여러
+독립적인 시도가 전부 같은 결과). 오늘부터 비선형 궤적최적화(iLQR)로
+전환한다 - crocoddyl/pydrake/casadi/mujoco_mpc 등 성숙한 라이브러리는
+이 환경에 설치돼있지 않고 인터넷 접근도 없어서 설치 불가 (확인함) -
+그래서 오늘까지 계속 쓴 `mjd_transitionFD`(선형화)를 그대로 재사용해서
+iLQR을 직접 구현한다.
+
+핵심 차이(지금까지의 TV-LQR과):
+  - 지금까지: 사람이 고른 웨이포인트(리언+스윙 각도)를 보간한 "궤적"
+    위에서 K(t)만 풀었다 - 궤적 자체는 최적화 대상이 아니었다.
+  - iLQR: 궤적(u_t)과 피드백(K_t)을 "실제 MuJoCo 동역학(접촉 포함)"에
+    대해 반복적으로 동시에 최적화한다. 접촉 모드를 미리 고정하지
+    않고, MuJoCo가 실제 기하구조로 접촉을 그대로 판정하게 두고
+    비용함수로만 "들어라/내려라/똑바로 서라"를 유도한다.
+
+워밍스타트: 완전히 처음부터 최적화하지 않고, tvlqr_step_return.py의
+"들기(T=8,LF=0.7) -> 즉시 내리기(T_descend=0.5, hold 게인 없음)"
+궤적(우리가 이미 알고 있는, 결국 쓰러지는 궤적)을 초기 궤적으로 삼아
+iLQR이 그걸 "안 쓰러지게" 고치도록 한다.
+"""
+import math
+
+import numpy as np
+import mujoco
+
+import common
+from pelvis_width_test import widen_pelvis
+from foot_offset_test import set_feet
+from kp_kv_test import LEG_ACTUATORS, scale_kp_kv
+from find_one_leg_equilibrium_v2 import mat2quat
+from find_one_leg_eq_current import solve_torso_for_lean_general
+from tvlqr_lift_v1 import smoothstep, foot_fz
+
+DT_OUTER = 0.01
+DU_CAP = math.radians(5.0)  # 한 스텝 피드백 보정의 최대 크기(trust region 안전장치)
+
+
+def build_model(kp_scale=1.0, contact_soften=1.0):
+    """kp_scale<1: 다리 액추에이터를 원래(150)보다 더 부드럽게 - 역방향
+    패스가 실패하는 근본 원인(뻣뻣한 액추에이터 때문에 A 행렬이 매우
+    비정규/non-normal해짐)을 완화하려는 시도. contact_soften>1: 발-바닥
+    접촉도 더 부드럽게(접촉 전환 자체의 비선형성 완화) - solref의 시간
+    상수를 늘린다. 둘 다 "최적화용 완화 모델"에서만 쓰고, 최종 검증은
+    항상 원래(뻣뻣한) 모델로 한다."""
+    model = common.load_model()
+    widen_pelvis(model, 0.40)
+    set_feet(model, 0.28, 0.16, 0.0)
+    scale_kp_kv(model, LEG_ACTUATORS, kp_scale)
+    if contact_soften != 1.0:
+        model.geom_solref[:, 0] *= contact_soften  # 시간상수(time constant) 확대 = 더 부드러운 접촉
+    model.opt.timestep = 0.0005
+    return model
+
+
+def make_warm_start(model, qpos_eq0, qvel_eq0, N, T_transition=8.0, LEAN_FRAC=0.70, T_descend=0.5,
+                     eq_path="best_one_leg_qpos_current_gn.npy"):
+    """tvlqr_step_return.py의 lift(no-hold)->즉시 descend 로직을 그대로
+    재생해서, N스텝짜리 u 시퀀스(워밍스타트)와 그 결과 qpos/qvel 궤적을
+    만든다."""
+    nv, nu = model.nv, model.nu
+    n_sub = round(DT_OUTER / model.opt.timestep)
+    qpos_eq1 = np.load(eq_path)
+    data0 = mujoco.MjData(model)
+    data0.qpos[:] = qpos_eq0
+    mujoco.mj_forward(model, data0)
+    foot_L_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "foot_L")
+    foot_R_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "foot_R")
+    target_foot_pos = data0.xpos[foot_L_id].copy()
+    target_foot_mat = data0.xmat[foot_L_id].copy().reshape(3, 3)
+    leg_L_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "leg_L")
+    pelvis_offset = model.body_pos[leg_L_id].copy()
+
+    def jq(name):
+        return model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)]
+
+    q_abduct_L = jq("hip_abduct_L")
+    q_hip_L, q_knee_L = jq("hip_L"), jq("knee_L")
+    q_ankle_roll_L, q_ankle_pitch_L = jq("ankle_roll_L"), jq("ankle_pitch_L")
+    q_abduct_R, q_hip_R, q_knee_R = jq("hip_abduct_R"), jq("hip_R"), jq("knee_R")
+    q_waist_roll, q_waist_pitch = jq("waist_roll"), jq("waist_pitch")
+    theta2 = qpos_eq0[q_hip_L]
+    theta3 = qpos_eq0[q_knee_L]
+    theta4 = qpos_eq0[q_ankle_roll_L]
+    theta5 = qpos_eq0[q_ankle_pitch_L]
+    theta1_final = qpos_eq1[q_abduct_L]
+    waist_roll_0, waist_roll_final = qpos_eq0[q_waist_roll], qpos_eq1[q_waist_roll]
+    waist_pitch_0, waist_pitch_final = qpos_eq0[q_waist_pitch], qpos_eq1[q_waist_pitch]
+    abduct_R_final = qpos_eq1[q_abduct_R]
+    hip_R_final = qpos_eq1[q_hip_R]
+    knee_R_final = qpos_eq1[q_knee_R]
+
+    def build_qpos(lean_s, swing_s):
+        theta1 = theta1_final * lean_s
+        P0, R0 = solve_torso_for_lean_general(theta1, theta2, theta3, theta4, theta5,
+                                               target_foot_pos, target_foot_mat, pelvis_offset)
+        quat0 = mat2quat(R0)
+        qpos = qpos_eq0.copy()
+        qpos[0:3] = P0
+        qpos[3:7] = quat0
+        qpos[q_abduct_L] = theta1
+        qpos[q_waist_roll] = waist_roll_0 + (waist_roll_final - waist_roll_0) * lean_s
+        qpos[q_waist_pitch] = waist_pitch_0 + (waist_pitch_final - waist_pitch_0) * lean_s
+        qpos[q_abduct_R] = abduct_R_final * swing_s
+        qpos[q_hip_R] = hip_R_final * swing_s
+        qpos[q_knee_R] = knee_R_final * swing_s
+        return qpos
+
+    def ctrl_of(qpos):
+        c = np.zeros(nu)
+        for i in range(nu):
+            jid = model.actuator_trnid[i, 0]
+            qadr = model.jnt_qposadr[jid]
+            c[i] = qpos[qadr]
+        return c
+
+    us = np.zeros((N, nu))
+    data = mujoco.MjData(model)
+    data.qpos[:] = qpos_eq0
+    data.qvel[:] = qvel_eq0
+    mujoco.mj_forward(model, data)
+    phase = "lift"
+    descend_start_t = None
+    for k in range(N):
+        t = k * DT_OUTER
+        fz_R = foot_fz(model, data, foot_R_id)
+        if phase == "lift":
+            s = min(1.0, t / T_transition)
+            if fz_R < 0.5 and t > 0.3 * T_transition:
+                phase = "descend"
+                descend_start_t = t
+            qpos_ref = build_qpos(smoothstep(min(1.0, s / LEAN_FRAC)), smoothstep(s))
+        elif phase == "descend":
+            s0 = min(1.0, (descend_start_t) / T_transition)
+            s = max(0.0, s0 * (1.0 - (t - descend_start_t) / T_descend))
+            if s <= 0.0:
+                phase = "restand"
+            qpos_ref = build_qpos(smoothstep(min(1.0, s / LEAN_FRAC)), smoothstep(s))
+        else:
+            qpos_ref = qpos_eq0
+        u = ctrl_of(qpos_ref)
+        us[k] = u
+        for _ in range(n_sub):
+            data.ctrl[:] = u
+            mujoco.mj_step(model, data)
+    return us
+
+
+def rollout(model, qpos0, qvel0, us):
+    """us: (N, nu) -> qpos_traj (N+1, nq), qvel_traj (N+1, nv)."""
+    nv = model.nv
+    nq = model.nq
+    N = us.shape[0]
+    n_sub = round(DT_OUTER / model.opt.timestep)
+    qpos_traj = np.zeros((N + 1, nq))
+    qvel_traj = np.zeros((N + 1, nv))
+    data = mujoco.MjData(model)
+    data.qpos[:] = qpos0
+    data.qvel[:] = qvel0
+    mujoco.mj_forward(model, data)
+    qpos_traj[0] = data.qpos
+    qvel_traj[0] = data.qvel
+    for k in range(N):
+        data.ctrl[:] = us[k]
+        for _ in range(n_sub):
+            mujoco.mj_step(model, data)
+        qpos_traj[k + 1] = data.qpos
+        qvel_traj[k + 1] = data.qvel
+    return qpos_traj, qvel_traj
+
+
+def linearize_outer_step(model, qpos_k, qvel_k, u_k):
+    """외부틱(0.01s=0.0005s x 20) 전체의 A,B가 필요하다. 처음엔
+    model.opt.timestep을 0.01s로 바꿔서 한 번에 선형화했는데, 뻣뻣한
+    액추에이터(kp=150) 때문에 단일 0.01s 스텝 선형화 자체가 심하게
+    비정규(non-normal)해서 - 고유값은 ~1.0인데도 과도응답이 10스텝
+    만에 수백만 배로 폭증(실제로 확인) - 역방향 패스에 쓸 수가 없었다.
+    제대로 하려면 0.0005s짜리 20개를 "체인"해야 한다:
+      A_outer = A_19 @ A_18 @ ... @ A_0
+      B_outer = A_19@...@A_1@B_0 + ... + A_19@B_18 + B_19
+    (제어 u_k가 20개 서브스텝 내내 동일하게 유지된다는 전제, 실제로도
+    그렇게 적용한다 - rollout()과 정확히 같은 조건)."""
+    nv, nu = model.nv, model.nu
+    n_sub = round(DT_OUTER / model.opt.timestep)
+    data = mujoco.MjData(model)
+    data.qpos[:] = qpos_k
+    data.qvel[:] = qvel_k
+    data.ctrl[:] = u_k
+    mujoco.mj_forward(model, data)
+
+    A_outer = np.eye(2 * nv)
+    B_outer = np.zeros((2 * nv, nu))
+    for _ in range(n_sub):
+        A_i = np.zeros((2 * nv, 2 * nv))
+        B_i = np.zeros((2 * nv, nu))
+        mujoco.mjd_transitionFD(model, data, 1e-6, True, A_i, B_i, None, None)
+        B_outer = A_i @ B_outer + B_i
+        A_outer = A_i @ A_outer
+        mujoco.mj_step(model, data)
+    return A_outer, B_outer
+
+
+def cost_derivs_state(model, qpos_k, qvel_k, qpos_target, w_tilt, w_foot, w_vel,
+                       foot_R_id, foot_target_h, eps=1e-4, qpos_track=None, w_track=0.0):
+    """상태(qpos,qvel)에 대한 비용의 국소(탄젠트) 1차/2차 도함수를
+    mjd_transitionFD와 같은 방식(탄젠트 섭동 + 유한차분)으로 직접 구한다.
+    비용 = 0.5*w_tilt*(기울기 관련 항) + 0.5*w_foot*(발높이 오차)^2
+         + 0.5*w_vel*||qvel||^2 + 0.5*w_track*(원래 웜스타트 자세로부터의 편차)^2
+    속도항은 이미 선형(탄젠트) 공간이라 해석적으로, 자세/발높이/추종 항은
+    비선형이라 유한차분으로 계산한다.
+
+    qpos_track(w_track>0일 때): 원래 웜스타트 궤적의 이 시점 자세 - "리프트
+    윈도우가 아직 시작 안 됐다고 체중이동 자체를 없었던 일로 되돌리는"
+    퇴행(2026-11-30에 실제로 확인: theta1이 -1.06도에서 -0.0007도로
+    되돌아가버림)을 막는 지속적인 당김(pull)이다."""
+    nv = model.nv
+
+    def cost_of_qpos(qpos):
+        data = mujoco.MjData(model)
+        data.qpos[:] = qpos
+        mujoco.mj_forward(model, data)
+        qx, qy = qpos[4], qpos[5]
+        tilt_term = 0.5 * w_tilt * (qx * qx + qy * qy)
+        foot_h = data.xpos[foot_R_id][2]
+        foot_term = 0.5 * w_foot * (max(0.0, foot_target_h - foot_h)) ** 2
+        track_term = 0.0
+        if w_track > 0.0:
+            dqt = np.zeros(nv)
+            mujoco.mj_differentiatePos(model, dqt, 1.0, qpos_track, qpos)
+            track_term = 0.5 * w_track * float(dqt @ dqt)
+        return tilt_term + foot_term + track_term
+
+    # qpos 부분(처음 nv 자유도에 해당하는 탄젠트)만 유한차분, qvel은 해석적
+    c0 = cost_of_qpos(qpos_k)
+    g_q = np.zeros(nv)
+    H_q = np.zeros((nv, nv))
+    dq = np.zeros(nv)
+    qpos_p = qpos_k.copy()
+    qpos_m = qpos_k.copy()
+    vals_p = np.zeros(nv)
+    vals_m = np.zeros(nv)
+    for i in range(nv):
+        dq[:] = 0.0
+        dq[i] = eps
+        mujoco.mj_integratePos(model, qpos_p, dq, 1.0)
+        dq[i] = -eps
+        mujoco.mj_integratePos(model, qpos_m, dq, 1.0)
+        vals_p[i] = cost_of_qpos(qpos_p)
+        vals_m[i] = cost_of_qpos(qpos_m)
+        g_q[i] = (vals_p[i] - vals_m[i]) / (2 * eps)
+        qpos_p[:] = qpos_k
+        qpos_m[:] = qpos_k
+    # 헤시안은 대각만(교차항 무시 - 실용적 단순화, 비용이 대부분 분리됨)
+    for i in range(nv):
+        dq[:] = 0.0
+        dq[i] = eps
+        mujoco.mj_integratePos(model, qpos_p, dq, 1.0)
+        dq[i] = -eps
+        mujoco.mj_integratePos(model, qpos_m, dq, 1.0)
+        cp = cost_of_qpos(qpos_p)
+        cm = cost_of_qpos(qpos_m)
+        H_q[i, i] = max(0.0, (cp - 2 * c0 + cm) / (eps * eps))
+        qpos_p[:] = qpos_k
+        qpos_m[:] = qpos_k
+
+    l_x = np.zeros(2 * nv)
+    l_xx = np.zeros((2 * nv, 2 * nv))
+    l_x[:nv] = g_q
+    l_xx[:nv, :nv] = H_q
+    l_x[nv:] = w_vel * qvel_k
+    l_xx[nv:, nv:] = w_vel * np.eye(nv)
+    c_total = c0 + 0.5 * w_vel * (qvel_k @ qvel_k)
+    return c_total, l_x, l_xx
+
+
+def terminal_cost_derivs(model, qpos_N, qvel_N, qpos_eq0, w_term_pos, w_term_orient,
+                          w_term_vel, eps=1e-4):
+    """터미널 비용: qpos_eq0(원래 서있기 자세)로부터의 탄젠트 편차 전체를
+    물어본다 - 방향(기울기)뿐 아니라 모든 관절각도 되돌아와야 "다시
+    섰다"고 할 수 있다. cost_derivs_state와 같은 방식(탄젠트 섭동 +
+    유한차분)으로 nv개 전부에 대해 계산한다."""
+    nv = model.nv
+    w = np.ones(nv) * w_term_pos
+    w[3:6] = w_term_orient  # 자유관절 회전 성분(탄젠트 idx 3,4,5)은 더 무겁게
+
+    def cost_of_qpos(qpos):
+        dq = np.zeros(nv)
+        mujoco.mj_differentiatePos(model, dq, 1.0, qpos_eq0, qpos)
+        return 0.5 * np.sum(w * dq * dq)
+
+    c0 = cost_of_qpos(qpos_N)
+    g_q = np.zeros(nv)
+    H_q = np.zeros(nv)
+    dq = np.zeros(nv)
+    qpos_p = qpos_N.copy()
+    qpos_m = qpos_N.copy()
+    for i in range(nv):
+        dq[:] = 0.0
+        dq[i] = eps
+        mujoco.mj_integratePos(model, qpos_p, dq, 1.0)
+        dq[i] = -eps
+        mujoco.mj_integratePos(model, qpos_m, dq, 1.0)
+        cp = cost_of_qpos(qpos_p)
+        cm = cost_of_qpos(qpos_m)
+        g_q[i] = (cp - cm) / (2 * eps)
+        H_q[i] = max(0.0, (cp - 2 * c0 + cm) / (eps * eps))
+        qpos_p[:] = qpos_N
+        qpos_m[:] = qpos_N
+
+    Vx = np.zeros(2 * nv)
+    Vxx = np.zeros((2 * nv, 2 * nv))
+    Vx[:nv] = g_q
+    Vxx[:nv, :nv] = np.diag(H_q)
+    Vx[nv:] = w_term_vel * qvel_N
+    Vxx[nv:, nv:] = w_term_vel * np.eye(nv)
+    c_total = c0 + 0.5 * w_term_vel * (qvel_N @ qvel_N)
+    return c_total, Vx, Vxx
+
+
+def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.05,
+             w_term_pos=50.0, w_term_orient=20000.0, w_term_vel=200.0, foot_target_h=None,
+             lift_window=None, eq_path="best_one_leg_qpos_current_gn.npy", verbose=True,
+             us_init=None, model=None, qpos_eq0=None, qvel_eq0=None, w_track=5.0,
+             qpos_track_traj_override=None, terminal_target_override=None):
+    if model is None:
+        model = build_model()
+    nv, nu = model.nv, model.nu
+    if qpos_eq0 is None:
+        qpos_eq0, qvel_eq0 = common.find_equilibrium(model)
+    foot_R_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "foot_R")
+    ctrl_limits = np.array([math.radians(30.0)] * nu)
+    for jname in ["hip_R", "hip_L", "knee_R", "knee_L"]:
+        aid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"act_{jname}")
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+        jrange = model.jnt_range[jid]
+        ctrl_limits[aid] = max(abs(jrange[0]), abs(jrange[1]))
+
+    if us_init is not None:
+        us = us_init
+    else:
+        us = make_warm_start(model, qpos_eq0, qvel_eq0, N, eq_path=eq_path)
+    qpos_traj, qvel_traj = rollout(model, qpos_eq0, qvel_eq0, us)
+
+    # 리언(체중이동) 궤적 추종 기준점 - us_init으로 이미 최적화된 이전 구간이
+    # 이어붙여지든 말든, "원래 웜스타트가 이 시점에 의도했던 자세"는 항상
+    # 이걸로 고정해서 쓴다. 리프트 윈도우 전에도 지속적으로 걸어서, 체중이동
+    # 자체를 "없었던 일"로 되돌리는 퇴행(2026-11-30에 실제로 겪음)을 막는다.
+    # qpos_track_traj_override: MPC처럼 전역 타임라인의 일부 구간만 풀 때,
+    # qpos_eq0에서부터 다시 계산하면 안 되고(시작 상태가 진짜 현재 상태라서
+    # 다름) 바깥에서 "전역 기준 궤적의 해당 구간 슬라이스"를 그대로 받는다.
+    if qpos_track_traj_override is not None:
+        qpos_track_traj = qpos_track_traj_override
+    else:
+        us_track_ref = make_warm_start(model, qpos_eq0, qvel_eq0, N, eq_path=eq_path)
+        qpos_track_traj, _ = rollout(model, qpos_eq0, qvel_eq0, us_track_ref)
+
+    if foot_target_h is None:
+        data0 = mujoco.MjData(model)
+        data0.qpos[:] = qpos_eq0
+        mujoco.mj_forward(model, data0)
+        foot_target_h = data0.xpos[foot_R_id][2] + 0.10  # 10cm 들기 목표
+    if lift_window is None:
+        lift_window = (int(0.25 * N), int(0.55 * N))
+
+    R_diag = np.ones(nu) * w_ctrl
+    # terminal_target_override: MPC 짧은 창에서는 "창 끝 = 전체 과업 완료"가
+    # 아니므로, 항상 qpos_eq0(서있기)로 당기면 안 된다 - 창 끝에서는 "전역
+    # 기준 궤적이 그 시점에 있으려던 자세"로 당기는 게 맞다.
+    term_target = qpos_eq0 if terminal_target_override is None else terminal_target_override
+
+    def total_cost(qpos_traj, qvel_traj, us):
+        c = 0.0
+        for k in range(N):
+            in_lift = lift_window[0] <= k < lift_window[1]
+            c_s, _, _ = cost_derivs_state(model, qpos_traj[k], qvel_traj[k], None,
+                                           w_tilt, w_foot if in_lift else 0.0, w_vel, foot_R_id, foot_target_h,
+                                           qpos_track=qpos_track_traj[k], w_track=w_track)
+            c += c_s * DT_OUTER
+            c += 0.5 * (us[k] @ (R_diag * us[k])) * DT_OUTER
+        c_term, _, _ = terminal_cost_derivs(model, qpos_traj[N], qvel_traj[N], term_target,
+                                             w_term_pos, w_term_orient, w_term_vel)
+        c += c_term
+        return c
+
+    cost_hist = [total_cost(qpos_traj, qvel_traj, us)]
+    if verbose:
+        print(f"iter -1 (워밍스타트): cost={cost_hist[-1]:.4f}")
+
+    n_sub = round(DT_OUTER / model.opt.timestep)
+    mu = 1.0          # Levenberg-Marquardt식 적응형 정칙화(Tassa et al. 2012)
+    MU_UP, MU_DOWN = 10.0, 10.0
+    MU_MIN, MU_MAX = 1e-6, 1e8
+
+    for it in range(n_iter):
+        # --- 매 바깥 반복에서 한 번만 선형화(궤적이 바뀌지 않는 동안은 재사용) ---
+        A_list, B_list = [], []
+        lx_list, lxx_list = [], []
+        for k in range(N):
+            A, B = linearize_outer_step(model, qpos_traj[k], qvel_traj[k], us[k])
+            A_list.append(A)
+            B_list.append(B)
+            in_lift = lift_window[0] <= k < lift_window[1]
+            _, l_x, l_xx = cost_derivs_state(model, qpos_traj[k], qvel_traj[k], None,
+                                              w_tilt, w_foot if in_lift else 0.0, w_vel,
+                                              foot_R_id, foot_target_h,
+                                              qpos_track=qpos_track_traj[k], w_track=w_track)
+            lx_list.append(l_x)
+            lxx_list.append(l_xx)
+        _, Vx_term, Vxx_term = terminal_cost_derivs(model, qpos_traj[N], qvel_traj[N], term_target,
+                                                      w_term_pos, w_term_orient, w_term_vel)
+
+        best_cost = cost_hist[-1]
+        accepted = False
+        backward_ok = False
+        for bt_attempt in range(25):  # mu를 키워가며 backward pass가 유효해질 때까지
+            Vx = Vx_term.copy()
+            Vxx = Vxx_term.copy()
+            K_list = [None] * N
+            kff_list = [None] * N
+            backward_ok = True
+            for k in range(N - 1, -1, -1):
+                A, B = A_list[k], B_list[k]
+                # Qxx도 정칙화된 Vxx를 쓴다(표준 Tassa식은 Quu/Qux만 정칙화하지만,
+                # 다리 액추에이터가 뻣뻣해서(A 노름이 매우 큼) Qxx가 순수 Vxx를
+                # 쓰면 한 스텝 만에 음의 고유값으로 발산하는 걸 직접 확인함 -
+                # 실용적으로 Qxx도 같이 정칙화해야 역방향 패스가 끝까지 간다.
+                Vxx_reg = Vxx + mu * np.eye(2 * nv)
+                Qx = lx_list[k] * DT_OUTER + A.T @ Vx
+                Qu = R_diag * us[k] * DT_OUTER + B.T @ Vx
+                Qxx = lxx_list[k] * DT_OUTER + A.T @ Vxx_reg @ A
+                Quu = np.diag(R_diag) * DT_OUTER + B.T @ Vxx_reg @ B
+                Qux = B.T @ Vxx_reg @ A
+                try:
+                    L = np.linalg.cholesky(Quu)  # Quu가 양의정부호인지 직접 확인
+                except np.linalg.LinAlgError:
+                    backward_ok = False
+                    break
+                Quu_inv = np.linalg.inv(Quu)
+                K = Quu_inv @ Qux
+                kff = Quu_inv @ Qu
+                K_list[k] = K
+                kff_list[k] = kff
+                Vx = Qx - K.T @ Quu @ kff
+                Vxx = Qxx - K.T @ Quu @ K
+                Vxx = 0.5 * (Vxx + Vxx.T)
+                if not np.all(np.isfinite(Vxx)):
+                    backward_ok = False
+                    break
+            if backward_ok:
+                break
+            mu = min(mu * MU_UP, MU_MAX)
+            if verbose:
+                print(f"    backward pass 실패(Quu 비양의정부호) -> mu={mu:.3g}로 올려서 재시도")
+
+        if not backward_ok:
+            if verbose:
+                print(f"iter {it}: backward pass를 끝까지 못 만듦(mu={mu:.3g}) - 중단")
+            break
+
+        for alpha in [1.0, 0.5, 0.25, 0.1, 0.05, 0.02]:
+            new_us = np.zeros_like(us)
+            data = mujoco.MjData(model)
+            data.qpos[:] = qpos_eq0
+            data.qvel[:] = qvel_eq0
+            mujoco.mj_forward(model, data)
+            new_qpos_traj = np.zeros_like(qpos_traj)
+            new_qvel_traj = np.zeros_like(qvel_traj)
+            new_qpos_traj[0] = data.qpos
+            new_qvel_traj[0] = data.qvel
+            ok = True
+            for k in range(N):
+                dq = np.zeros(nv)
+                mujoco.mj_differentiatePos(model, dq, 1.0, qpos_traj[k], data.qpos)
+                dv = data.qvel - qvel_traj[k]
+                dx = np.concatenate([dq, dv])
+                du = -alpha * kff_list[k] - K_list[k] @ dx
+                # 피드백 게인(K)이 매우 큰(수백) 경직 시스템이라, dx가 선형
+                # 근사 유효범위를 벗어나면 du가 순식간에 터진다 - 한 스텝에서
+                # 허용하는 du 크기 자체를 직접 캡(실용적 안전장치, trust region)
+                du_norm = np.linalg.norm(du)
+                if du_norm > DU_CAP:
+                    du = du * (DU_CAP / du_norm)
+                u_new = np.clip(us[k] + du, -ctrl_limits, ctrl_limits)
+                new_us[k] = u_new
+                data.ctrl[:] = u_new
+                for _ in range(n_sub):
+                    mujoco.mj_step(model, data)
+                if not np.all(np.isfinite(data.qpos)):
+                    ok = False
+                    break
+                new_qpos_traj[k + 1] = data.qpos
+                new_qvel_traj[k + 1] = data.qvel
+            if not ok:
+                continue
+            c_new = total_cost(new_qpos_traj, new_qvel_traj, new_us)
+            if verbose:
+                print(f"    alpha={alpha}: c_new={c_new:.4f} (현재 최선 {best_cost:.4f}, mu={mu:.3g})")
+            if c_new < best_cost:
+                best_cost = c_new
+                us = new_us
+                qpos_traj = new_qpos_traj
+                qvel_traj = new_qvel_traj
+                accepted = True
+                break
+        cost_hist.append(best_cost)
+        if accepted:
+            mu = max(mu / MU_DOWN, MU_MIN)
+        else:
+            mu = min(mu * MU_UP, MU_MAX)
+        if verbose:
+            print(f"iter {it}: cost={best_cost:.4f} {'(수용)' if accepted else '(개선 실패)'} mu={mu:.3g}")
+        if not accepted and mu >= MU_MAX:
+            break
+
+    return us, qpos_traj, qvel_traj, cost_hist, model, qpos_eq0, qvel_eq0
+
+
+def run_staged(N_stages=(100, 200, 300, 400), n_iter_per_stage=12, kp_scale=1.0,
+               contact_soften=1.0, **kwargs):
+    """N=400을 한 번에 최적화하려니 dU_CAP이 보수적이라(한 스텝 5도)
+    충분히 못 바뀌고 역방향 패스도 결국 실패했다 - 대신 짧은 구간부터
+    수렴시키고, 그 결과를 이어붙여서 점점 늘려가는 continuation(연속법)
+    방식으로 간다. kp_scale<1/contact_soften>1: 최적화 전용 완화 모델."""
+    model = build_model(kp_scale=kp_scale, contact_soften=contact_soften)
+    qpos_eq0, qvel_eq0 = common.find_equilibrium(model)
+    us = None
+    qpos_traj = qvel_traj = cost_hist = None
+    for N in N_stages:
+        if us is None:
+            us_init = None
+        else:
+            prev_N = us.shape[0]
+            if N <= prev_N:
+                us_init = us[:N]
+            else:
+                tail = make_warm_start(model, qpos_eq0, qvel_eq0, N, eq_path=kwargs.get(
+                    "eq_path", "best_one_leg_qpos_current_gn.npy"))
+                us_init = np.concatenate([us, tail[prev_N:]], axis=0)
+        print(f"=== 구간 N={N} ({N*DT_OUTER:.2f}초) ===")
+        us, qpos_traj, qvel_traj, cost_hist, model, qpos_eq0, qvel_eq0 = run_ilqr(
+            N=N, n_iter=n_iter_per_stage, us_init=us_init, model=model,
+            qpos_eq0=qpos_eq0, qvel_eq0=qvel_eq0, **kwargs)
+        tilt_final = common.tilt_deg(qpos_traj[-1])
+        print(f"  -> N={N} 끝: 최종 tilt={tilt_final:.2f}도, cost={cost_hist[-1]:.4f}")
+    return us, qpos_traj, qvel_traj, cost_hist, model, qpos_eq0, qvel_eq0
+
+
+def run_stiffness_continuation(us_init, N, kp_schedule=(0.3, 0.5, 0.7, 1.0),
+                                n_iter_per_stage=10, contact_soften=1.0, **kwargs):
+    """완화 모델(kp_scale=0.3)에서 찾은 좋은 궤적을 soft->stiff 모델로
+    점진적으로 다시 최적화(연속법/homotopy) - 완화 모델에서만 좋았던
+    궤적이 실제(뻣뻣한) 모델로 바로 안 옮겨지는 간극을 좁힌다."""
+    us = us_init
+    qpos_eq0 = qvel_eq0 = model = qpos_traj = qvel_traj = cost_hist = None
+    for kp_scale in kp_schedule:
+        print(f"=== kp_scale={kp_scale} ===")
+        model = build_model(kp_scale=kp_scale, contact_soften=contact_soften)
+        qpos_eq0, qvel_eq0 = common.find_equilibrium(model)
+        us, qpos_traj, qvel_traj, cost_hist, model, qpos_eq0, qvel_eq0 = run_ilqr(
+            N=N, n_iter=n_iter_per_stage, us_init=us, model=model,
+            qpos_eq0=qpos_eq0, qvel_eq0=qvel_eq0, **kwargs)
+        tilt_final = common.tilt_deg(qpos_traj[-1])
+        max_tilt = max(common.tilt_deg(qpos_traj[k]) for k in range(len(qpos_traj)))
+        print(f"  -> kp_scale={kp_scale} 끝: 최종tilt={tilt_final:.2f} 최대tilt={max_tilt:.2f} cost={cost_hist[-1]:.4f}")
+    return us, qpos_traj, qvel_traj, cost_hist, model, qpos_eq0, qvel_eq0
+
+
+def run_mpc(N_total=200, H=40, replan_every=10, n_iter_per_replan=6,
+            lift_window_global=(130, 260), foot_target_h=None,
+            eq_path="best_one_leg_qpos_current_gn.npy", verbose=True, **ilqr_kwargs):
+    """완화 모델로 최적화해서 실제(강성) 모델로 "옮기는" 간극 자체가 문제의
+    근원이었다(연속법도 kp=0.3->0.35 첫 단계부터 깨짐) - MPC는 그 간극을
+    우회한다: 처음부터 끝까지 실제 강성 모델 위에서, 매 replan_every틱마다
+    "진짜 현재 상태"에서 짧은 호라이즌(H)만 다시 최적화하고 그 중
+    replan_every개만 적용한다. 전체 4초 전체를 한 번에 맞게 열 필요가
+    없고, 백워드패스 체인도 H개로 짧아서 조건이 훨씬 덜 나빠질 거라는
+    기대다."""
+    model = build_model(kp_scale=1.0, contact_soften=1.0)  # 처음부터 실제(강성) 모델
+    nv, nu = model.nv, model.nu
+    qpos_eq0, qvel_eq0 = common.find_equilibrium(model)
+    foot_R_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "foot_R")
+    if foot_target_h is None:
+        data0 = mujoco.MjData(model)
+        data0.qpos[:] = qpos_eq0
+        mujoco.mj_forward(model, data0)
+        foot_target_h = data0.xpos[foot_R_id][2] + 0.10
+
+    # 이어붙이기/추적 기준으로 쓸 전역 참조 궤적 - 한 번만 계산(실제 모델 위에서).
+    us_ref = make_warm_start(model, qpos_eq0, qvel_eq0, N_total, eq_path=eq_path)
+    qpos_ref_traj, qvel_ref_traj = rollout(model, qpos_eq0, qvel_eq0, us_ref)
+
+    data_real = mujoco.MjData(model)
+    data_real.qpos[:] = qpos_eq0
+    data_real.qvel[:] = qvel_eq0
+    mujoco.mj_forward(model, data_real)
+    n_sub = round(DT_OUTER / model.opt.timestep)
+
+    applied_us = np.zeros((N_total, nu))
+    tilt_hist = [common.tilt_deg(data_real.qpos)]
+    plan_us = us_ref[:H].copy()
+
+    t = 0
+    while t < N_total:
+        H_cur = min(H, N_total - t)
+        lw0 = max(0, min(H_cur, lift_window_global[0] - t))
+        lw1 = max(0, min(H_cur, lift_window_global[1] - t))
+        lift_window_local = (lw0, lw1) if lw1 > lw0 else (H_cur, H_cur)
+        # 리프트 윈도우가 끝난(디센트 시작) 뒤로는 "참조 웜스타트가 그 시점에
+        # 있으려던 자세"를 목표로 삼으면 안 된다 - 그 웜스타트 자체가
+        # (오늘 계속 확인했듯) 결국 쓰러지는 궤적이라, 그걸 추종/터미널
+        # 타겟으로 쓰면 MPC가 쓰러지는 방향으로 계속 끌려간다. 디센트
+        # 시작 이후로는 그냥 "실제로 다시 서있는 자세(qpos_eq0)"를 목표로.
+        restand_start = lift_window_global[1]
+        qpos_track_slice = qpos_ref_traj[t:t + H_cur + 1].copy()
+        local_restand = restand_start - t
+        if local_restand < qpos_track_slice.shape[0]:
+            qpos_track_slice[max(0, local_restand):] = qpos_eq0
+        term_target = qpos_eq0 if t + H_cur >= restand_start else qpos_ref_traj[t + H_cur]
+
+        qpos_now = data_real.qpos.copy()
+        qvel_now = data_real.qvel.copy()
+
+        us_init = plan_us[:H_cur].copy()
+        if us_init.shape[0] < H_cur:
+            pad_val = us_ref[min(t + us_init.shape[0], N_total - 1)]
+            pad = np.tile(pad_val, (H_cur - us_init.shape[0], 1))
+            us_init = np.concatenate([us_init, pad], axis=0)
+
+        us_plan, qpos_plan, qvel_plan, cost_hist_mpc, _, _, _ = run_ilqr(
+            N=H_cur, n_iter=n_iter_per_replan, us_init=us_init, model=model,
+            qpos_eq0=qpos_now, qvel_eq0=qvel_now,
+            lift_window=lift_window_local, foot_target_h=foot_target_h,
+            qpos_track_traj_override=qpos_track_slice,
+            terminal_target_override=term_target,
+            eq_path=eq_path, verbose=False, **ilqr_kwargs)
+
+        n_apply = min(replan_every, H_cur)
+        fell_at = None
+        for i in range(n_apply):
+            u = us_plan[i]
+            applied_us[t + i] = u
+            data_real.ctrl[:] = u
+            for _ in range(n_sub):
+                mujoco.mj_step(model, data_real)
+            tilt_hist.append(common.tilt_deg(data_real.qpos))
+            if tilt_hist[-1] > 60:
+                fell_at = t + i
+                break
+        if fell_at is not None:
+            if verbose:
+                print(f"  t={fell_at} ({fell_at*DT_OUTER:.2f}s)에서 쓰러짐 (tilt={tilt_hist[-1]:.1f}도)")
+            return applied_us[:fell_at + 1], tilt_hist, fell_at
+
+        plan_us = us_plan[n_apply:]
+        t += n_apply
+        if verbose:
+            print(f"t={t}/{N_total} ({t*DT_OUTER:.2f}s) tilt={tilt_hist[-1]:.2f}도 "
+                  f"(replan cost {cost_hist_mpc[0]:.2f}->{cost_hist_mpc[-1]:.2f})")
+
+    return applied_us, tilt_hist, None
+
+
+def verify_on_real_model(us, qpos_eq0=None, qvel_eq0=None):
+    """완화된(soft) 모델에서 찾은 u 시퀀스를, 최종적으로는 항상 원래
+    (뻣뻣한, kp_scale=1.0) 실제 모델에서 그대로 돌려 검증한다."""
+    model = build_model(kp_scale=1.0, contact_soften=1.0)
+    if qpos_eq0 is None:
+        qpos_eq0, qvel_eq0 = common.find_equilibrium(model)
+    qpos_traj, qvel_traj = rollout(model, qpos_eq0, qvel_eq0, us)
+    tilts = [common.tilt_deg(qpos_traj[k]) for k in range(len(qpos_traj))]
+    max_tilt = max(tilts)
+    fell_at = next((k for k, t in enumerate(tilts) if t > 55), None)
+    return qpos_traj, qvel_traj, tilts, max_tilt, fell_at
+
+
+if __name__ == "__main__":
+    us, qpos_traj, qvel_traj, cost_hist, model, qpos_eq0, qvel_eq0 = run_ilqr()
+    tilt_final = common.tilt_deg(qpos_traj[-1])
+    print(f"최종 tilt(마지막 스텝) = {tilt_final:.2f}도")
+    print(f"비용 추이: {cost_hist}")
