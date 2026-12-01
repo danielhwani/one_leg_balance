@@ -58,7 +58,7 @@ def build_model(kp_scale=1.0, contact_soften=1.0):
 def make_warm_start(model, qpos_eq0, qvel_eq0, N, T_transition=8.0, LEAN_FRAC=0.70, T_descend=0.5,
                      eq_path="best_one_leg_qpos_current_gn.npy",
                      swing_abduct_scale=1.0, swing_hip_scale=1.0, swing_knee_scale=1.0,
-                     swing_arm_deg=0.0):
+                     swing_arm_deg=0.0, arm_spread_deg=0.0):
     """tvlqr_step_return.py의 lift(no-hold)->즉시 descend 로직을 그대로
     재생해서, N스텝짜리 u 시퀀스(워밍스타트)와 그 결과 qpos/qvel 궤적을
     만든다.
@@ -73,7 +73,12 @@ def make_warm_start(model, qpos_eq0, qvel_eq0, N, T_transition=8.0, LEAN_FRAC=0.
     swing_arm_deg: 스탠스 쪽 팔(shoulder_abduct_L)을 스윙과 같은 타이밍
     (swing_s)으로 흔든다 - 예전(마스터 브랜치, 2026-11-23) 캡처포인트
     분석에서 "스탠스 쪽 팔을 흔들면 CP_y가 넓어진다"고 확인한 것과
-    같은 메커니즘을 MPC에서 다시 시도."""
+    같은 메커니즘을 MPC에서 다시 시도.
+
+    arm_spread_deg: 양팔을 대칭으로(타이트로프 워커처럼) 벌린다 - swing_arm_deg와
+    달리 스윙 타이밍이 아니라 체중이동 타이밍(lean_s)에 맞춰 벌리고 다시
+    서면서 접는다. CoM 이동이 아니라 롤 축 관성모멘트를 늘려 외란에 대한
+    각가속도를 줄이는 걸 기대하는 실험(2026-12-01, 사용자 제안)."""
     nv, nu = model.nv, model.nu
     n_sub = round(DT_OUTER / model.opt.timestep)
     qpos_eq1 = np.load(eq_path)
@@ -96,7 +101,9 @@ def make_warm_start(model, qpos_eq0, qvel_eq0, N, T_transition=8.0, LEAN_FRAC=0.
     q_abduct_R, q_hip_R, q_knee_R = jq("hip_abduct_R"), jq("hip_R"), jq("knee_R")
     q_waist_roll, q_waist_pitch = jq("waist_roll"), jq("waist_pitch")
     q_shoulder_abduct_L = jq("shoulder_abduct_L")
+    q_shoulder_abduct_R = jq("shoulder_abduct_R")
     shoulder_abduct_L_0 = qpos_eq0[q_shoulder_abduct_L]
+    shoulder_abduct_R_0 = qpos_eq0[q_shoulder_abduct_R]
     theta2 = qpos_eq0[q_hip_L]
     theta3 = qpos_eq0[q_knee_L]
     theta4 = qpos_eq0[q_ankle_roll_L]
@@ -122,7 +129,9 @@ def make_warm_start(model, qpos_eq0, qvel_eq0, N, T_transition=8.0, LEAN_FRAC=0.
         qpos[q_abduct_R] = abduct_R_final * swing_s
         qpos[q_hip_R] = hip_R_final * swing_s
         qpos[q_knee_R] = knee_R_final * swing_s
-        qpos[q_shoulder_abduct_L] = shoulder_abduct_L_0 + math.radians(swing_arm_deg) * swing_s
+        qpos[q_shoulder_abduct_L] = (shoulder_abduct_L_0 + math.radians(swing_arm_deg) * swing_s
+                                     + math.radians(arm_spread_deg) * lean_s)
+        qpos[q_shoulder_abduct_R] = shoulder_abduct_R_0 - math.radians(arm_spread_deg) * lean_s
         return qpos
 
     def ctrl_of(qpos):
@@ -606,7 +615,7 @@ def run_mpc(N_total=200, H=40, replan_every=10, n_iter_per_replan=6,
             lift_window_global=(130, 260), foot_target_h=None,
             eq_path="best_one_leg_qpos_current_gn.npy", verbose=True,
             swing_abduct_scale=1.0, swing_hip_scale=1.0, swing_knee_scale=1.0,
-            swing_arm_deg=0.0, **ilqr_kwargs):
+            swing_arm_deg=0.0, arm_spread_deg=0.0, **ilqr_kwargs):
     """완화 모델로 최적화해서 실제(강성) 모델로 "옮기는" 간극 자체가 문제의
     근원이었다(연속법도 kp=0.3->0.35 첫 단계부터 깨짐) - MPC는 그 간극을
     우회한다: 처음부터 끝까지 실제 강성 모델 위에서, 매 replan_every틱마다
@@ -629,7 +638,8 @@ def run_mpc(N_total=200, H=40, replan_every=10, n_iter_per_replan=6,
                               swing_abduct_scale=swing_abduct_scale,
                               swing_hip_scale=swing_hip_scale,
                               swing_knee_scale=swing_knee_scale,
-                              swing_arm_deg=swing_arm_deg)
+                              swing_arm_deg=swing_arm_deg,
+                              arm_spread_deg=arm_spread_deg)
     qpos_ref_traj, qvel_ref_traj = rollout(model, qpos_eq0, qvel_eq0, us_ref)
 
     data_real = mujoco.MjData(model)
