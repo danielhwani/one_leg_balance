@@ -8,11 +8,15 @@ mpc_step_recovery_demo.py가 저장한 mpc_full_us.npy(실제 강성 모델
 
 실행 순서:
   1) python mpc_step_recovery_demo.py   (최초 1회, 몇 분 걸림 - mpc_full_us.npy 생성)
-  2) python view_mpc_step_recovery.py   (그 결과를 뷰어로 재생)
+  2) python view_mpc_step_recovery.py [파일경로]   (그 결과를 뷰어로 재생,
+     파일경로를 안 주면 mpc_full_us.npy)
+
+예: python view_mpc_step_recovery.py mpc_hilift_20cm_us.npy
 
 창을 닫으면 종료. 콘솔에 0.3초마다 tilt를 출력한다.
 """
 import os
+import sys
 import time
 
 import numpy as np
@@ -22,14 +26,13 @@ import mujoco.viewer
 import common
 from ilqr_step_return import build_model, DT_OUTER
 
-US_PATH = "mpc_full_us.npy"
-
 
 def main():
-    if not os.path.exists(US_PATH):
-        print(f"{US_PATH}가 없습니다. 먼저 'python mpc_step_recovery_demo.py'를 실행해서 생성하세요.")
+    us_path = sys.argv[1] if len(sys.argv) > 1 else "mpc_full_us.npy"
+    if not os.path.exists(us_path):
+        print(f"{us_path}가 없습니다. 먼저 'python mpc_step_recovery_demo.py'를 실행해서 생성하세요.")
         return
-    us = np.load(US_PATH)
+    us = np.load(us_path)
     model = build_model(kp_scale=1.0, contact_soften=1.0)
     nv = model.nv
     n_sub = round(DT_OUTER / model.opt.timestep)
@@ -40,7 +43,7 @@ def main():
     data.qvel[:] = qvel_eq0
     mujoco.mj_forward(model, data)
 
-    print(f"{len(us)}틱({len(us)*DT_OUTER:.2f}초) 재생. 창을 닫으면 종료.")
+    print(f"{us_path}: {len(us)}틱({len(us)*DT_OUTER:.2f}초) 재생. 창을 닫으면 종료.")
     last_print = -1.0
     with mujoco.viewer.launch_passive(model, data) as viewer:
         viewer.cam.distance = 6.0

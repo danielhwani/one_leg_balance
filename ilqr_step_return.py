@@ -319,11 +319,26 @@ def terminal_cost_derivs(model, qpos_N, qvel_N, qpos_eq0, w_term_pos, w_term_ori
     return c_total, Vx, Vxx
 
 
+def foot_target_at(k, lift_window, base_h, target_h, ramp_frac=0.6):
+    """리프트 윈도우 내내 똑같은 목표높이를 걸면(계단함수), "최대한 빨리
+    도달해서 벌점을 줄이자"는 유인이 생겨 급하게 들게 된다(실제로
+    2026-12-01에 w_foot을 올렸을 때 확인). 사람처럼 서서히 들게 하려면
+    목표 자체를 윈도우 안에서 ramp_frac 지점까지 서서히 올리고(smoothstep),
+    그 뒤로는 유지한다 - 급하게 들 유인 자체를 없앤다."""
+    w0, w1 = lift_window
+    if k < w0:
+        return base_h
+    span = max(1, w1 - w0)
+    s = (k - w0) / span
+    ramp_s = min(1.0, s / max(1e-6, ramp_frac))
+    return base_h + (target_h - base_h) * smoothstep(ramp_s)
+
+
 def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.05,
              w_term_pos=50.0, w_term_orient=20000.0, w_term_vel=200.0, foot_target_h=None,
              lift_window=None, eq_path="best_one_leg_qpos_current_gn.npy", verbose=True,
              us_init=None, model=None, qpos_eq0=None, qvel_eq0=None, w_track=5.0,
-             qpos_track_traj_override=None, terminal_target_override=None):
+             qpos_track_traj_override=None, terminal_target_override=None, foot_ramp_frac=0.6):
     if model is None:
         model = build_model()
     nv, nu = model.nv, model.nu
@@ -356,11 +371,12 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
         us_track_ref = make_warm_start(model, qpos_eq0, qvel_eq0, N, eq_path=eq_path)
         qpos_track_traj, _ = rollout(model, qpos_eq0, qvel_eq0, us_track_ref)
 
+    data0 = mujoco.MjData(model)
+    data0.qpos[:] = qpos_eq0
+    mujoco.mj_forward(model, data0)
+    base_foot_h = data0.xpos[foot_R_id][2]
     if foot_target_h is None:
-        data0 = mujoco.MjData(model)
-        data0.qpos[:] = qpos_eq0
-        mujoco.mj_forward(model, data0)
-        foot_target_h = data0.xpos[foot_R_id][2] + 0.10  # 10cm 들기 목표
+        foot_target_h = base_foot_h + 0.10  # 10cm 들기 목표
     if lift_window is None:
         lift_window = (int(0.25 * N), int(0.55 * N))
 
@@ -374,8 +390,9 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
         c = 0.0
         for k in range(N):
             in_lift = lift_window[0] <= k < lift_window[1]
+            target_k = foot_target_at(k, lift_window, base_foot_h, foot_target_h, foot_ramp_frac)
             c_s, _, _ = cost_derivs_state(model, qpos_traj[k], qvel_traj[k], None,
-                                           w_tilt, w_foot if in_lift else 0.0, w_vel, foot_R_id, foot_target_h,
+                                           w_tilt, w_foot if in_lift else 0.0, w_vel, foot_R_id, target_k,
                                            qpos_track=qpos_track_traj[k], w_track=w_track)
             c += c_s * DT_OUTER
             c += 0.5 * (us[k] @ (R_diag * us[k])) * DT_OUTER
@@ -402,9 +419,10 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
             A_list.append(A)
             B_list.append(B)
             in_lift = lift_window[0] <= k < lift_window[1]
+            target_k = foot_target_at(k, lift_window, base_foot_h, foot_target_h, foot_ramp_frac)
             _, l_x, l_xx = cost_derivs_state(model, qpos_traj[k], qvel_traj[k], None,
                                               w_tilt, w_foot if in_lift else 0.0, w_vel,
-                                              foot_R_id, foot_target_h,
+                                              foot_R_id, target_k,
                                               qpos_track=qpos_track_traj[k], w_track=w_track)
             lx_list.append(l_x)
             lxx_list.append(l_xx)
