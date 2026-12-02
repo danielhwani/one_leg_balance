@@ -229,18 +229,51 @@ def linearize_outer_step(model, qpos_k, qvel_k, u_k):
 
 
 def cost_derivs_state(model, qpos_k, qvel_k, qpos_target, w_tilt, w_foot, w_vel,
-                       foot_R_id, foot_target_h, eps=1e-4, qpos_track=None, w_track=0.0):
+                       foot_R_id, foot_target_h, eps=1e-4, qpos_track=None, w_track=0.0,
+                       w_foot_fwd=0.0, foot_fwd_target=None,
+                       w_hip_fwd=0.0, hip_fwd_target=None, hip_R_qidx=None,
+                       w_lock=0.0, lock_specs=None):
     """상태(qpos,qvel)에 대한 비용의 국소(탄젠트) 1차/2차 도함수를
     mjd_transitionFD와 같은 방식(탄젠트 섭동 + 유한차분)으로 직접 구한다.
     비용 = 0.5*w_tilt*(기울기 관련 항) + 0.5*w_foot*(발높이 오차)^2
+         + 0.5*w_foot_fwd*(발 전방이동 오차)^2
          + 0.5*w_vel*||qvel||^2 + 0.5*w_track*(원래 웜스타트 자세로부터의 편차)^2
-    속도항은 이미 선형(탄젠트) 공간이라 해석적으로, 자세/발높이/추종 항은
+    속도항은 이미 선형(탄젠트) 공간이라 해석적으로, 자세/발높이/추종/전방이동 항은
     비선형이라 유한차분으로 계산한다.
 
     qpos_track(w_track>0일 때): 원래 웜스타트 궤적의 이 시점 자세 - "리프트
     윈도우가 아직 시작 안 됐다고 체중이동 자체를 없었던 일로 되돌리는"
     퇴행(2026-11-30에 실제로 확인: theta1이 -1.06도에서 -0.0007도로
-    되돌아가버림)을 막는 지속적인 당김(pull)이다."""
+    되돌아가버림)을 막는 지속적인 당김(pull)이다.
+
+    w_foot_fwd/foot_fwd_target(2026-12-02): 세로(z) 발높이 비용과 똑같은
+    구조(목표에 도달하면 포화)의 가로(x) 전방이동 비용 - "다리를 앞으로
+    내밀면 비용이 줄어든다"는 유인이 전혀 없으면 MPC가 그냥 안 움직이고
+    만다는 걸 확인(w_track=5.0만으로는 유인이 너무 약함)했기 때문에 추가.
+
+    월드 좌표 x로 걸었던 1차 버전은 "다리를 진짜로 뻗는" 대신 "골반
+    전체를 뒤로 빼서" 상대적으로 발을 앞에 있는 것처럼 만드는 허점이
+    있었다(실제로 확인: pelvis_x가 -11cm 밀림, hip_R은 겨우 2도).
+    그래서 foot_fwd_target/foot_x 둘 다 **골반(qpos[0]) 기준 상대
+    x좌표**로 바꿨다 - 골반이 뒤로 빠지는 걸로는 더 이상 비용이 줄지
+    않는다.
+
+    w_hip_fwd/hip_fwd_target/hip_R_qidx(2026-12-02): 골반 기준 상대
+    버전도 여전히 "틈"이 있었다(hip_abduct_R/L+ankle_roll_R+waist_pitch
+    조합으로 똑같은 x오차를 더 싸게 줄여버림, hip_R은 겨우 2도만
+    움직임) - 그래서 Cartesian 목표 자체를 버리고, `hip_R` 관절각도
+    자체에 직접 거는 비용으로 바꾼다. 다른 관절로는 절대 이 비용을
+    줄일 수 없다(관절각도는 다른 관절과 섞이지 않는 독립 좌표).
+
+    w_lock/lock_specs(2026-12-02): hip_R 직접비용은 hip_R 자체는
+    정말로 목표(14.3도)까지 움직였지만, "순효과"(발이 골반보다 앞에
+    있기)는 ankle_pitch_R(-12.7도)이 허벅지가 나간 만큼 발목에서
+    되돌리고 waist_pitch(-6.4도, 상체가 뒤로 꺾임)가 무게중심을
+    상쇄하는 새로운 보상 경로로 빠져나갔다(실제 확인). hip_R 비용
+    자체는 막을 수 없으니, 대신 보상에 쓰인 그 관절들을 작은 범위
+    밖으로 못 나가게 박스 제약처럼 걸어 보상 경로 자체를 봉쇄한다:
+    0.5*w_lock*max(0, |관절값| - limit)^2 - limit 안에서는 비용 0,
+    벗어나면 급격히 커짐."""
     nv = model.nv
 
     def cost_of_qpos(qpos):
@@ -251,12 +284,25 @@ def cost_derivs_state(model, qpos_k, qvel_k, qpos_target, w_tilt, w_foot, w_vel,
         tilt_term = 0.5 * w_tilt * (qx * qx + qy * qy)
         foot_h = data.xpos[foot_R_id][2]
         foot_term = 0.5 * w_foot * (max(0.0, foot_target_h - foot_h)) ** 2
+        fwd_term = 0.0
+        if w_foot_fwd > 0.0 and foot_fwd_target is not None:
+            foot_x_rel = data.xpos[foot_R_id][0] - qpos[0]  # 골반(qpos[0]) 기준 상대
+            fwd_term = 0.5 * w_foot_fwd * (max(0.0, foot_fwd_target - foot_x_rel)) ** 2
+        hip_term = 0.0
+        if w_hip_fwd > 0.0 and hip_fwd_target is not None:
+            hip_val = qpos[hip_R_qidx]
+            hip_term = 0.5 * w_hip_fwd * (max(0.0, hip_fwd_target - hip_val)) ** 2
         track_term = 0.0
         if w_track > 0.0:
             dqt = np.zeros(nv)
             mujoco.mj_differentiatePos(model, dqt, 1.0, qpos_track, qpos)
             track_term = 0.5 * w_track * float(dqt @ dqt)
-        return tilt_term + foot_term + track_term
+        lock_term = 0.0
+        if w_lock > 0.0 and lock_specs:
+            for qidx, limit in lock_specs:
+                over = max(0.0, abs(qpos[qidx]) - limit)
+                lock_term += 0.5 * w_lock * over * over
+        return tilt_term + foot_term + fwd_term + hip_term + track_term + lock_term
 
     # qpos 부분(처음 nv 자유도에 해당하는 탄젠트)만 유한차분, qvel은 해석적
     c0 = cost_of_qpos(qpos_k)
@@ -364,13 +410,21 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
              w_term_pos=50.0, w_term_orient=20000.0, w_term_vel=200.0, foot_target_h=None,
              lift_window=None, eq_path="best_one_leg_qpos_current_gn.npy", verbose=True,
              us_init=None, model=None, qpos_eq0=None, qvel_eq0=None, w_track=5.0,
-             qpos_track_traj_override=None, terminal_target_override=None, foot_ramp_frac=0.6):
+             qpos_track_traj_override=None, terminal_target_override=None, foot_ramp_frac=0.6,
+             w_foot_fwd=0.0, foot_fwd_target=None, w_hip_fwd=0.0, hip_fwd_target=None,
+             w_lock=0.0, lock_joint_names=None, lock_limit_deg=3.0):
     if model is None:
         model = build_model()
     nv, nu = model.nv, model.nu
     if qpos_eq0 is None:
         qpos_eq0, qvel_eq0 = common.find_equilibrium(model)
     foot_R_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "foot_R")
+    hip_R_qidx = model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "hip_R")]
+    lock_specs = None
+    if lock_joint_names:
+        lock_limit = math.radians(lock_limit_deg)
+        lock_specs = [(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)], lock_limit)
+                      for jn in lock_joint_names]
     ctrl_limits = np.array([math.radians(30.0)] * nu)
     for jname in ["hip_R", "hip_L", "knee_R", "knee_L"]:
         aid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"act_{jname}")
@@ -401,6 +455,7 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
     data0.qpos[:] = qpos_eq0
     mujoco.mj_forward(model, data0)
     base_foot_h = data0.xpos[foot_R_id][2]
+    base_foot_x = data0.xpos[foot_R_id][0] - qpos_eq0[0]  # 골반 기준 상대
     if foot_target_h is None:
         foot_target_h = base_foot_h + 0.10  # 10cm 들기 목표
     if lift_window is None:
@@ -417,9 +472,16 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
         for k in range(N):
             in_lift = lift_window[0] <= k < lift_window[1]
             target_k = foot_target_at(k, lift_window, base_foot_h, foot_target_h, foot_ramp_frac)
+            target_fwd_k = (foot_target_at(k, lift_window, base_foot_x, foot_fwd_target, foot_ramp_frac)
+                            if foot_fwd_target is not None else None)
             c_s, _, _ = cost_derivs_state(model, qpos_traj[k], qvel_traj[k], None,
                                            w_tilt, w_foot if in_lift else 0.0, w_vel, foot_R_id, target_k,
-                                           qpos_track=qpos_track_traj[k], w_track=w_track)
+                                           qpos_track=qpos_track_traj[k], w_track=w_track,
+                                           w_foot_fwd=w_foot_fwd if in_lift else 0.0,
+                                           foot_fwd_target=target_fwd_k,
+                                           w_hip_fwd=w_hip_fwd if in_lift else 0.0,
+                                           hip_fwd_target=hip_fwd_target, hip_R_qidx=hip_R_qidx,
+                                           w_lock=w_lock if in_lift else 0.0, lock_specs=lock_specs)
             c += c_s * DT_OUTER
             c += 0.5 * (us[k] @ (R_diag * us[k])) * DT_OUTER
         c_term, _, _ = terminal_cost_derivs(model, qpos_traj[N], qvel_traj[N], term_target,
@@ -446,10 +508,17 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
             B_list.append(B)
             in_lift = lift_window[0] <= k < lift_window[1]
             target_k = foot_target_at(k, lift_window, base_foot_h, foot_target_h, foot_ramp_frac)
+            target_fwd_k = (foot_target_at(k, lift_window, base_foot_x, foot_fwd_target, foot_ramp_frac)
+                            if foot_fwd_target is not None else None)
             _, l_x, l_xx = cost_derivs_state(model, qpos_traj[k], qvel_traj[k], None,
                                               w_tilt, w_foot if in_lift else 0.0, w_vel,
                                               foot_R_id, target_k,
-                                              qpos_track=qpos_track_traj[k], w_track=w_track)
+                                              qpos_track=qpos_track_traj[k], w_track=w_track,
+                                              w_foot_fwd=w_foot_fwd if in_lift else 0.0,
+                                              foot_fwd_target=target_fwd_k,
+                                              w_hip_fwd=w_hip_fwd if in_lift else 0.0,
+                                              hip_fwd_target=hip_fwd_target, hip_R_qidx=hip_R_qidx,
+                                              w_lock=w_lock if in_lift else 0.0, lock_specs=lock_specs)
             lx_list.append(l_x)
             lxx_list.append(l_xx)
         _, Vx_term, Vxx_term = terminal_cost_derivs(model, qpos_traj[N], qvel_traj[N], term_target,
