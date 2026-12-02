@@ -48,23 +48,43 @@ hip_abduct_R/L(-6도)+ankle_roll_R(+5.7도)+waist_pitch(+2.2도) 등
 실제로 발의 전방이동으로 이어지는지 확인한다.
 
 결과(w_lock=30000, ±3도): `ankle_pitch_R` -12.7°→-7.2°,
-`waist_pitch` -6.4°→-4.7°로 보상이 절반 가까이 줄었고, **그 결과
-처음으로 발이 골반보다 실제로 앞서 나갔다(전방이동 0.03cm→8.75cm,
-hip_R 11.9°, 치팅 없이 진짜 굴곡으로). tilt는 소폭 올랐지만(6.41도)
-낙상 기준(~10~11도)엔 여유가 있었고 낙상 없음.**
+`waist_pitch` -6.4°→-4.7°로 보상이 절반 가까이 줄었고, 당시엔
+"골반 기준 상대" 전방이동이 0.03cm→8.75cm로 늘어서 성공으로
+보고했었다 - **그런데 이것도 또 다른 측정 함정이었다(사용자가
+뷰어로 직접 보고 "오른발을 앞으로 내딛지 못하고 제자리에 놓는다"고
+재차 지적, 2026-12-02 후속 확인).** 골반 자체가 균형 잡느라
+뒤로 11.6cm까지 크게 출렁였는데, "골반 기준 상대" 지표는 그
+골반의 후퇴를 발의 전진으로 잘못 해석한 것 - **스탠스발(`foot_L`,
+고정된 기준점) 대비로 다시 재보면 스윙발은 한 번도 앞서 나간 적이
+없다(항상 -3.5~-7.9cm, 즉 계속 뒤에 있음), 월드좌표로도 계속
+뒤로(-3~4cm) 가 있었다.** 2차 시도에서 잡았던 "골반 후퇴" 함정이
+이번엔 비용함수가 아니라 제 보고용 측정 지표 쪽에서 똑같이 샌 것.
 
-6차 시도(가중치만 더 올려보기, w_lock=100000)로 한계를 확인: 잠금
-가중치를 3배 넘게 올렸는데도 `ankle_pitch_R`(-7.05°)과
-`waist_pitch`(-4.42°)는 거의 그대로였고, 대신 전방이동이
-8.75→5.99cm로 **오히려 줄었다**. 이는 그 보정량이 더 이상
-"싸게 피할 수 있는 치팅"이 아니라 **다리를 앞으로 내밀면서 균형을
-유지하는 데 실제로 필요한 최소량**에 가까워졌다는 뜻으로 해석된다 -
-더 누르면 보정이 줄기보단 전방이동 자체가 희생된다. 5차(w_lock=30000)
-설정이 최선이고, 최종 결론으로 이걸 유지한다.
+6차 시도(가중치만 더 올려보기, w_lock=100000)는 (당시 기준으로는)
+한계를 확인하려 한 것이었으나, 지금 보면 5차의 "성공"이 허상이었던
+것과 같은 이유로 의미가 없다 - `ankle_pitch_R`(-7.05°)과
+`waist_pitch`(-4.42°)는 거의 그대로였고 "골반 기준" 전방이동만
+8.75→5.99cm로 줄었는데, 이 역시 골반의 출렁임 패턴이 달라진
+결과일 뿐 실제 전방 스텝과는 무관하다.
+
+**최종 결론(정정, 2026-12-02): 5차 구조 확장(hip_R 직접비용 +
+ankle_pitch_R/waist_pitch 잠금)도 실패다.** `hip_R` 자체는 치팅
+없이 목표까지 굴곡했지만(11.9°), 그 효과가 실제 "발을 앞에
+내딛기"로 이어지지 않았다 - 다리를 앞으로 내밀면 균형을 위해
+골반 전체가 반대로/따라서 크게 흔들려야 하고, 그 전신 반응이
+스윙발의 상대적 전진 효과를 지워버린다. 관절 치환(2~4차)은
+막았지만, **전신 균형 반응 자체가 네 번째 "상쇄 경로"였다** - 이건
+개별 관절을 잠그는 식으로는 막을 수 없다(균형에 꼭 필요한
+전신 반응이라서, 5차/6차 비교가 보여준 바로 그 "진짜 바닥"이기
+때문). 접지 상태를 유지하며 다리만 내미는 것과 "스텝"(발을 들어
+옮겨 디딘 뒤 체중을 넘기는 것) 사이에는 질적인 차이가 있고, 후자
+없이는 소프트 비용 MPC로 전방 스탠스 자체가 어려워 보인다.
 
 고관절 벌림 없음(abduct_scale=0), 무릎 최소(knee_scale=0.3),
 hip_R 관절각도 목표 +15도(w_hip_fwd=30000, 세로 리프트의 w_foot과
 같은 가중치), ankle_pitch_R/waist_pitch 잠금(w_lock=30000, ±3도).
+(아래 출력의 "forward foot displacement (pelvis-relative)"는
+위에서 설명한 대로 오해를 유발하는 지표임 - 믿지 말 것.)
 """
 import math
 
@@ -112,11 +132,13 @@ d = mujoco.MjData(model)
 def jq(name):
     return model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)]
 
+foot_L_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "foot_L")
 q_hip_R = jq("hip_R")
 q_ankle_pitch_R = jq("ankle_pitch_R")
 q_waist_pitch = jq("waist_pitch")
 foot_h_traj = []
-foot_x_rel_traj = []
+foot_x_rel_traj = []  # 골반 기준 - 골반 자체가 출렁이면 오해를 유발하는 지표(2026-12-02 확인)
+foot_x_stance_rel_traj = []  # 스탠스발(foot_L, 고정 기준점) 기준 - 진짜 전방이동 지표
 pelvis_x_traj = []
 hip_R_traj = []
 ankle_pitch_R_traj = []
@@ -126,6 +148,7 @@ for k in range(qpos_traj.shape[0]):
     mujoco.mj_forward(model, d)
     foot_h_traj.append(d.xpos[foot_R_id][2])
     foot_x_rel_traj.append(d.xpos[foot_R_id][0] - qpos_traj[k][0])
+    foot_x_stance_rel_traj.append(d.xpos[foot_R_id][0] - d.xpos[foot_L_id][0])
     pelvis_x_traj.append(qpos_traj[k][0])
     hip_R_traj.append(qpos_traj[k][q_hip_R])
     ankle_pitch_R_traj.append(qpos_traj[k][q_ankle_pitch_R])
@@ -133,8 +156,11 @@ for k in range(qpos_traj.shape[0]):
 max_clear = max(foot_h_traj) - base_z
 k_peak = int(np.argmax(foot_h_traj))
 max_fwd_rel = max(foot_x_rel_traj) - foot_x_rel_traj[0]
+max_fwd_stance_rel = max(foot_x_stance_rel_traj) - foot_x_stance_rel_traj[0]
 print(f"achieved max foot clearance(off ground) = {max_clear*100:.2f}cm at t={k_peak*0.01:.2f}s")
-print(f"achieved max forward foot displacement (pelvis-relative) = {max_fwd_rel*100:.2f}cm")
+print(f"[오해유발 지표, 믿지 말 것] forward foot displacement (pelvis-relative) = {max_fwd_rel*100:.2f}cm")
+print(f"[진짜 지표] forward foot displacement (stance-foot-relative) = {max_fwd_stance_rel*100:.2f}cm "
+      f"(양수 = 스탠스발보다 앞, 음수 = 뒤 - 2026-12-02 확인: 5차도 끝까지 음수)")
 print(f"pelvis_x range = [{min(pelvis_x_traj)*100:.2f}, {max(pelvis_x_traj)*100:.2f}]cm "
       f"(0 = 안 밀림, 2차 시도는 -11cm로 뒤로 밀렸었음)")
 print(f"hip_R max deg = {math.degrees(max(hip_R_traj)):.2f}")
