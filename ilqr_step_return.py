@@ -684,18 +684,51 @@ def run_mpc(N_total=200, H=40, replan_every=10, n_iter_per_replan=6,
             lift_window_global=(130, 260), foot_target_h=None,
             eq_path="best_one_leg_qpos_current_gn.npy", verbose=True,
             swing_abduct_scale=1.0, swing_hip_scale=1.0, swing_knee_scale=1.0,
-            swing_arm_deg=0.0, arm_spread_deg=0.0, **ilqr_kwargs):
+            swing_arm_deg=0.0, arm_spread_deg=0.0,
+            push_tick=None, push_force_vec=None, push_duration=0.1,
+            restand_qpos_override=None, T_transition=8.0, T_descend=0.5,
+            **ilqr_kwargs):
     """완화 모델로 최적화해서 실제(강성) 모델로 "옮기는" 간극 자체가 문제의
     근원이었다(연속법도 kp=0.3->0.35 첫 단계부터 깨짐) - MPC는 그 간극을
     우회한다: 처음부터 끝까지 실제 강성 모델 위에서, 매 replan_every틱마다
     "진짜 현재 상태"에서 짧은 호라이즌(H)만 다시 최적화하고 그 중
     replan_every개만 적용한다. 전체 4초 전체를 한 번에 맞게 열 필요가
     없고, 백워드패스 체인도 H개로 짧아서 조건이 훨씬 덜 나빠질 거라는
-    기대다."""
+    기대다.
+
+    push_tick/push_force_vec/push_duration (2026-12-03, step-strategy 실험
+    시작): 가슴(chest) 바디에 push_chest_test.py와 같은 방식(xfrc_applied,
+    위치가 있는 실제 힘)으로 짧은 외력을 가한다 - "왜" 발을 내딛어야
+    하는지에 대한 실제 물리적 이유(외력에 밀려서)를 만든다. 지금까지의
+    "전방 스탠스" 실험(외력 없이 그냥 다리를 앞으로 내밀어보라는 인위적
+    과제)과 근본적으로 다른 설정 - 거기선 "성공"을 숫자 지표로 판단해야
+    해서 그 지표 자체가 게임당했지만, 여기선 성공 기준이 "쓰러지나
+    안쓰러지나"라는 물리적으로 명확한 결과라 지표 게이밍 문제가 없다.
+
+    restand_qpos_override (없으면 기존과 동일하게 qpos_eq0로 되돌아감):
+    리프트/디센트가 끝난 뒤 추종/터미널 목표로 삼을 자세를 원래 서있던
+    자세가 아니라 다른(새 위치로 내딛은) 자세로 바꾼다 - 이게 바로
+    "제자리에 다시 내려놓기"와 "다른 자리에 내딛기"의 핵심 차이. 완벽한
+    평형점(qacc_free=0)을 새로 풀어야 하는 게 아니라, MPC 자체가 매
+    replan마다 실제 상태에서 피드백으로 교정하기 때문에 근사치 타겟이면
+    충분하다는 전제(이 프로젝트의 one-leg 평형점들도 |qacc_free|~1.8
+    정도의 근사치로 충분했던 것과 같은 논리).
+
+    T_transition/T_descend (2026-12-03, 발견: lift_window_global을 좁혀도
+    make_warm_start 내부의 lean/swing 스케줄은 이 둘의 기본값(8.0s/0.5s,
+    조용한 무외력 상황용)을 그대로 썼다 - 그래서 발 높이 비용의 스케줄
+    (lift_window_global)과 전신 자세 추종 비용의 스케줄(T_transition)이
+    서로 다른 타임스케일로 어긋나 있었다: 예를 들어 lift_window_global=
+    (0,100)(1.0s)인데 T_transition=8.0이면 tick100 시점에 s=1.0/8.0=0.125
+    라 스윙다리가 거의 안 움직인 "거의 서있는" 자세를 추종하면서 동시에
+    발은 벌써 공중에 떠 있으라는 상충된 목표를 추종하던 것. push 상황의
+    빠른 캐치스텝을 테스트하려면 이 둘을 같은 타임스케일로 맞춰야 한다."""
     model = build_model(kp_scale=1.0, contact_soften=1.0)  # 처음부터 실제(강성) 모델
     nv, nu = model.nv, model.nu
     qpos_eq0, qvel_eq0 = common.find_equilibrium(model)
     foot_R_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "foot_R")
+    chest_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "chest")
+    restand_qpos = qpos_eq0 if restand_qpos_override is None else restand_qpos_override
     if foot_target_h is None:
         data0 = mujoco.MjData(model)
         data0.qpos[:] = qpos_eq0
@@ -704,6 +737,7 @@ def run_mpc(N_total=200, H=40, replan_every=10, n_iter_per_replan=6,
 
     # 이어붙이기/추적 기준으로 쓸 전역 참조 궤적 - 한 번만 계산(실제 모델 위에서).
     us_ref = make_warm_start(model, qpos_eq0, qvel_eq0, N_total, eq_path=eq_path,
+                              T_transition=T_transition, T_descend=T_descend,
                               swing_abduct_scale=swing_abduct_scale,
                               swing_hip_scale=swing_hip_scale,
                               swing_knee_scale=swing_knee_scale,
@@ -736,8 +770,8 @@ def run_mpc(N_total=200, H=40, replan_every=10, n_iter_per_replan=6,
         qpos_track_slice = qpos_ref_traj[t:t + H_cur + 1].copy()
         local_restand = restand_start - t
         if local_restand < qpos_track_slice.shape[0]:
-            qpos_track_slice[max(0, local_restand):] = qpos_eq0
-        term_target = qpos_eq0 if t + H_cur >= restand_start else qpos_ref_traj[t + H_cur]
+            qpos_track_slice[max(0, local_restand):] = restand_qpos
+        term_target = restand_qpos if t + H_cur >= restand_start else qpos_ref_traj[t + H_cur]
 
         qpos_now = data_real.qpos.copy()
         qvel_now = data_real.qvel.copy()
@@ -761,6 +795,12 @@ def run_mpc(N_total=200, H=40, replan_every=10, n_iter_per_replan=6,
         for i in range(n_apply):
             u = us_plan[i]
             applied_us[t + i] = u
+            global_tick = t + i
+            if (push_force_vec is not None and push_tick is not None
+                    and push_tick <= global_tick < push_tick + push_duration / DT_OUTER):
+                data_real.xfrc_applied[chest_id, 0:3] = push_force_vec
+            else:
+                data_real.xfrc_applied[chest_id, 0:3] = 0.0
             data_real.ctrl[:] = u
             for _ in range(n_sub):
                 mujoco.mj_step(model, data_real)
