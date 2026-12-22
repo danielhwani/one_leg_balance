@@ -1,0 +1,162 @@
+"""view_descend_mpc.py
+---------------------
+2026-12-22 (세션11): 깊은 한발 서기(qpos_eq1, 45cm 클리어런스, hip_R=20°/
+knee_R=30°) -> 두발 서기 디센트+정착을, 고정 게인 LQR 스케줄 대신
+수용-호라이즌 MPC(iLQR, 매 0.1초마다 "진짜 현재 상태"에서 0.4초짜리
+짧은 호라이즌을 다시 최적화하고 앞 0.1초만 적용)로 푼 결과를 뷰어로
+직접 재생한다.
+
+배경: 지난 세션들에서 고정 게인 LQR 스케줄 방식(Q/R 재설계 + 11앵커
+조밀 스케줄 + 발목 레벨링 + 접촉-인지 앵커 등 10가지 넘는 변형)으로는
+25.16초/30초에서 결국 쓰러졌다 - 공통 원인은 "착지 순간 실제 상태
+(특히 발목 각속도 수 rad/s급 충격)에 안 맞는, 다른 지점에서
+선형화된 게인을 쓰는 것"이었다. MPC는 매 0.1초마다 실제 상태에서
+실제(접촉 포함) 비선형 동역학으로 다시 최적화하므로 이 문제 자체가
+구조적으로 없다.
+
+결과(mpc_descend_receding.py, 헤드리스): 4초 전체 완주, 최종
+tilt=0.005도, 최대 tilt=18.00도(착지 직후 과도상태). 이 스크립트는
+그 결과를 뷰어로 재생해서 시각적으로 확인한다 - 매 리플랜(0.1초)
+구간마다 실제로 다시 최적화하면서 그만큼씩 뷰어를 갱신하므로
+실시간보다는 느리게 재생된다(계산 자체가 오래 걸림).
+
+실행: python view_descend_mpc.py
+창을 닫으면 종료.
+"""
+import sys
+import time
+
+import numpy as np
+import mujoco
+import mujoco.viewer
+
+sys.path.insert(0, r"D:\claude_test\one_leg_balance")
+import common
+from lift_cp_gated_widen_k1 import build_conservative_one_leg_qpos, build_ctrl0_full
+from lift_descend_mirror import smoothstep
+
+from view_descend_contact_aware import LeveledTrajectory
+from ilqr_step_return import run_ilqr, DT_OUTER
+from pelvis_width_test import widen_pelvis
+from foot_offset_test import set_feet
+from kp_kv_test import LEG_ACTUATORS, scale_kp_kv
+
+N_TOTAL = 400   # 4초: 디센트(~1~1.5초) + 정착(~2.5~3초)
+H = 40          # 0.4초짜리 재계획 호라이즌
+REPLAN_EVERY = 10  # 0.1초마다 재계획
+N_ITER_PER_REPLAN = 6
+T_DESCEND_WARM = 1.2  # 웜스타트 기준 궤적이 s=0->1로 가는 데 걸리는 시간
+
+# 2026-12-22: MPC는 고정 게인 LQR 스케줄과 달리 넓은 발(0.35/0.35)이
+# 필요 없음을 확인 (mpc_narrow_foot_sweep.py / mpc_narrow_foot_full4s.py).
+# half_width=0.20, foot_size_y=0.16(원래 기본 발 폭)으로 4초 전체 깔끔하게
+# 수렴(final_tilt=0.001도). half_width=0.16(펠비스까지 좁힘)은 tilt이
+# 2~8도대에서 안 가라앉아 채택하지 않음.
+HALF_WIDTH = 0.20
+FOOT_SIZE_Y = 0.16
+
+
+def build_model_cfg():
+    model = common.load_model()
+    widen_pelvis(model, HALF_WIDTH)
+    set_feet(model, 0.28, FOOT_SIZE_Y, 0.0)
+    scale_kp_kv(model, LEG_ACTUATORS, 3.0)
+    model.opt.timestep = 0.0005
+    return model
+
+
+def main():
+    model = build_model_cfg()
+    nv, nu = model.nv, model.nu
+    n_sub = round(DT_OUTER / model.opt.timestep)
+
+    print("두 발/한 발 평형점 계산 중...")
+    qpos_eq0, qvel_eq0 = common.find_equilibrium(model)
+    qpos_eq1 = build_conservative_one_leg_qpos(model, qpos_eq0)
+    traj = LeveledTrajectory(model, qpos_eq0, qpos_eq1)
+
+    print("전역 웜스타트/추종기준 궤적 생성 중...")
+    us_ref = np.zeros((N_TOTAL, nu))
+    qpos_ref_traj = np.zeros((N_TOTAL + 1, model.nq))
+    qpos_ref_traj[0] = qpos_eq1
+    N_descend_ticks = int(T_DESCEND_WARM / DT_OUTER)
+    for k in range(N_TOTAL):
+        if k < N_descend_ticks:
+            s = smoothstep(min(1.0, k / N_descend_ticks))
+        else:
+            s = 1.0
+        qpos_ref = traj.qpos_at(s)
+        us_ref[k] = build_ctrl0_full(model, qpos_ref)
+        s_next = smoothstep(min(1.0, (k + 1) / N_descend_ticks)) if (k + 1) < N_descend_ticks else 1.0
+        qpos_ref_traj[k + 1] = traj.qpos_at(s_next)
+
+    data = mujoco.MjData(model)
+    data.qpos[:] = qpos_eq1
+    data.qvel[:] = np.zeros(nv)
+    mujoco.mj_forward(model, data)
+
+    plan_us = us_ref[:H].copy()
+    t = 0
+    fallen = False
+
+    print("뷰어 시작. 매 0.1초마다 실제 상태에서 재계획(iLQR)하므로 느리게 재생됨. 창을 닫으면 종료.")
+    with mujoco.viewer.launch_passive(model, data) as viewer:
+        viewer.cam.distance = 6.0
+        viewer.cam.azimuth = 180
+        viewer.cam.elevation = -15
+        viewer.cam.lookat[:] = [0.0, 0.0, 1.2]
+        while viewer.is_running() and t < N_TOTAL and not fallen:
+            H_cur = min(H, N_TOTAL - t)
+            qpos_track_slice = qpos_ref_traj[t:t + H_cur + 1].copy()
+            term_target = qpos_eq0
+
+            qpos_now = data.qpos.copy()
+            qvel_now = data.qvel.copy()
+
+            us_init = plan_us[:H_cur].copy()
+            if us_init.shape[0] < H_cur:
+                pad_val = us_ref[min(t + us_init.shape[0], N_TOTAL - 1)]
+                pad = np.tile(pad_val, (H_cur - us_init.shape[0], 1))
+                us_init = np.concatenate([us_init, pad], axis=0)
+
+            us_plan, qpos_plan, qvel_plan, cost_hist_mpc, _, _, _ = run_ilqr(
+                N=H_cur, n_iter=N_ITER_PER_REPLAN, us_init=us_init, model=model,
+                qpos_eq0=qpos_now, qvel_eq0=qvel_now,
+                lift_window=(0, 0), foot_target_h=0.0,
+                qpos_track_traj_override=qpos_track_slice,
+                terminal_target_override=term_target,
+                w_tilt=400.0, w_vel=2.0, w_ctrl=0.05,
+                w_term_pos=50.0, w_term_orient=20000.0, w_term_vel=200.0,
+                w_track=5.0, verbose=False)
+
+            n_apply = min(REPLAN_EVERY, H_cur)
+            for i in range(n_apply):
+                if not viewer.is_running():
+                    break
+                u = us_plan[i]
+                data.ctrl[:] = u
+                for _ in range(n_sub):
+                    mujoco.mj_step(model, data)
+                viewer.sync()
+                time.sleep(0.01)
+                tilt = common.tilt_deg(data.qpos)
+                if tilt > 55 and not fallen:
+                    print(f"  >>> 쓰러짐! t={data.time:.3f}")
+                    fallen = True
+                    break
+
+            plan_us = us_plan[n_apply:]
+            t += n_apply
+            print(f"t={t}/{N_TOTAL} ({t*DT_OUTER:.2f}s) tilt={common.tilt_deg(data.qpos):.2f}도 "
+                  f"(replan cost {cost_hist_mpc[0]:.2f}->{cost_hist_mpc[-1]:.2f})")
+
+        if not fallen and t >= N_TOTAL:
+            print(f"\n성공! 전체 {N_TOTAL}틱({N_TOTAL*DT_OUTER:.1f}초) 완주, 최종 tilt={common.tilt_deg(data.qpos):.3f}도")
+            print("창을 닫으면 종료.")
+            while viewer.is_running():
+                viewer.sync()
+                time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    main()
