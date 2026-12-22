@@ -28,7 +28,7 @@ N_TOTAL = 400
 H = 40
 REPLAN_EVERY = 10
 N_ITER_PER_REPLAN = 6
-T_DESCEND_WARM = 1.2
+T_DESCEND_WARM = 0.1  # 2026-12-22: 1.2->0.1초로 단축해도 안정성 동일 (view_descend_mpc.py 참고)
 
 
 def main():
