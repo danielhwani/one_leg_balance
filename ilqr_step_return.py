@@ -232,7 +232,8 @@ def cost_derivs_state(model, qpos_k, qvel_k, qpos_target, w_tilt, w_foot, w_vel,
                        foot_R_id, foot_target_h, eps=1e-4, qpos_track=None, w_track=0.0,
                        w_foot_fwd=0.0, foot_fwd_target=None,
                        w_hip_fwd=0.0, hip_fwd_target=None, hip_R_qidx=None,
-                       w_lock=0.0, lock_specs=None):
+                       w_lock=0.0, lock_specs=None,
+                       w_com=0.0, foot_L_id=None, com_half_x=None, com_half_y=None):
     """상태(qpos,qvel)에 대한 비용의 국소(탄젠트) 1차/2차 도함수를
     mjd_transitionFD와 같은 방식(탄젠트 섭동 + 유한차분)으로 직접 구한다.
     비용 = 0.5*w_tilt*(기울기 관련 항) + 0.5*w_foot*(발높이 오차)^2
@@ -273,7 +274,20 @@ def cost_derivs_state(model, qpos_k, qvel_k, qpos_target, w_tilt, w_foot, w_vel,
     자체는 막을 수 없으니, 대신 보상에 쓰인 그 관절들을 작은 범위
     밖으로 못 나가게 박스 제약처럼 걸어 보상 경로 자체를 봉쇄한다:
     0.5*w_lock*max(0, |관절값| - limit)^2 - limit 안에서는 비용 0,
-    벗어나면 급격히 커짐."""
+    벗어나면 급격히 커짐.
+
+    w_com/foot_L_id/com_half_x/com_half_y(2026-12-04): 지금까지(push-step
+    실험, lift_cp_gated* 실험) 비용함수에 CoM/ZMP/캡처포인트 항이 전혀
+    없다는 게 근본 원인으로 진단됐다 - 발 높이/틸트/추종 비용만 있어서,
+    실제 이륙 시점에 CoM이 지지발 풋프린트 바깥(22cm/10cm)으로 이미
+    나가 있어도 비용함수는 전혀 알아채지 못했다. foot_term과 똑같은
+    구조(목표/허용범위 안에서는 0, 벗어나면 제곱으로 커짐)로 CoM의
+    x/y를 지지발(foot_L) 기준 허용범위 안에 묶는다. 속도(캡처포인트의
+    모멘텀 항)는 안 넣는다 - iLQR은 전체 궤적을 한꺼번에 최적화하는
+    구조라(이 리프트 윈도우 전체에 대해 매번 백워드패스를 다시 풀어
+    "미래의 위반"을 지금 교정한다), 위치 비용만으로도 반응형 피드백
+    (lift_cp_gated.py)과 달리 사전에(anticipatory) 피할 가능성이 있다
+    - 이게 맞는지는 실측으로 확인할 것."""
     nv = model.nv
 
     def cost_of_qpos(qpos):
@@ -302,7 +316,15 @@ def cost_derivs_state(model, qpos_k, qvel_k, qpos_target, w_tilt, w_foot, w_vel,
             for qidx, limit in lock_specs:
                 over = max(0.0, abs(qpos[qidx]) - limit)
                 lock_term += 0.5 * w_lock * over * over
-        return tilt_term + foot_term + fwd_term + hip_term + track_term + lock_term
+        com_term = 0.0
+        if w_com > 0.0 and foot_L_id is not None:
+            com_xy = data.subtree_com[0][:2]
+            foot_L_xy = data.xpos[foot_L_id][:2]
+            rel = com_xy - foot_L_xy
+            over_x = max(0.0, abs(rel[0]) - com_half_x)
+            over_y = max(0.0, abs(rel[1]) - com_half_y)
+            com_term = 0.5 * w_com * (over_x * over_x + over_y * over_y)
+        return tilt_term + foot_term + fwd_term + hip_term + track_term + lock_term + com_term
 
     # qpos 부분(처음 nv 자유도에 해당하는 탄젠트)만 유한차분, qvel은 해석적
     c0 = cost_of_qpos(qpos_k)
@@ -412,13 +434,18 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
              us_init=None, model=None, qpos_eq0=None, qvel_eq0=None, w_track=5.0,
              qpos_track_traj_override=None, terminal_target_override=None, foot_ramp_frac=0.6,
              w_foot_fwd=0.0, foot_fwd_target=None, w_hip_fwd=0.0, hip_fwd_target=None,
-             w_lock=0.0, lock_joint_names=None, lock_limit_deg=3.0):
+             w_lock=0.0, lock_joint_names=None, lock_limit_deg=3.0,
+             w_com=0.0, com_margin_frac=0.8):
     if model is None:
         model = build_model()
     nv, nu = model.nv, model.nu
     if qpos_eq0 is None:
         qpos_eq0, qvel_eq0 = common.find_equilibrium(model)
     foot_R_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "foot_R")
+    foot_L_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "foot_L")
+    foot_L_geom = model.body_geomadr[foot_L_id]
+    com_half_x = model.geom_size[foot_L_geom][0] * com_margin_frac
+    com_half_y = model.geom_size[foot_L_geom][1] * com_margin_frac
     hip_R_qidx = model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "hip_R")]
     lock_specs = None
     if lock_joint_names:
@@ -481,7 +508,9 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
                                            foot_fwd_target=target_fwd_k,
                                            w_hip_fwd=w_hip_fwd if in_lift else 0.0,
                                            hip_fwd_target=hip_fwd_target, hip_R_qidx=hip_R_qidx,
-                                           w_lock=w_lock if in_lift else 0.0, lock_specs=lock_specs)
+                                           w_lock=w_lock if in_lift else 0.0, lock_specs=lock_specs,
+                                           w_com=w_com if in_lift else 0.0, foot_L_id=foot_L_id,
+                                           com_half_x=com_half_x, com_half_y=com_half_y)
             c += c_s * DT_OUTER
             c += 0.5 * (us[k] @ (R_diag * us[k])) * DT_OUTER
         c_term, _, _ = terminal_cost_derivs(model, qpos_traj[N], qvel_traj[N], term_target,
@@ -518,7 +547,9 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
                                               foot_fwd_target=target_fwd_k,
                                               w_hip_fwd=w_hip_fwd if in_lift else 0.0,
                                               hip_fwd_target=hip_fwd_target, hip_R_qidx=hip_R_qidx,
-                                              w_lock=w_lock if in_lift else 0.0, lock_specs=lock_specs)
+                                              w_lock=w_lock if in_lift else 0.0, lock_specs=lock_specs,
+                                              w_com=w_com if in_lift else 0.0, foot_L_id=foot_L_id,
+                                              com_half_x=com_half_x, com_half_y=com_half_y)
             lx_list.append(l_x)
             lxx_list.append(l_xx)
         _, Vx_term, Vxx_term = terminal_cost_derivs(model, qpos_traj[N], qvel_traj[N], term_target,
