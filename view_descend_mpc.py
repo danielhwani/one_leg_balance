@@ -42,7 +42,14 @@ from foot_offset_test import set_feet
 from kp_kv_test import LEG_ACTUATORS, scale_kp_kv
 
 N_TOTAL = 400   # 4초: 디센트(~1~1.5초) + 정착(~2.5~3초)
-H = 40          # 0.4초짜리 재계획 호라이즌
+H = 20          # 0.2초짜리 재계획 호라이즌
+# 2026-12-23: horizon_sweep.py로 H=40,30,25,20,15,10을 전체 4초로 스윕.
+# 선형화 비용이 거의 H*n_sub에 비례해서 H를 줄이면 직접 더 빨라짐 -
+# H=20까지는 end_tilt가 0.001->0.003도로 사실상 그대로인데(elapsed
+# 23.3s->14.4s, 1.62배), H=15부터 눈에 띄게 나빠지기 시작(end_tilt
+# 0.013도)하고 H=10(=REPLAN_EVERY, 재계획-적용 간 여유분 0)은 0.140도로
+# 뚜렷이 나빠짐 - H=20을 채택(REPLAN_EVERY 대비 10틱=0.1초 여유분이
+# 남아서, 나중에 백그라운드 파이프라이닝에 쓸 버퍼도 확보됨).
 REPLAN_EVERY = 10  # 0.1초마다 재계획
 N_ITER_PER_REPLAN = 6
 EARLY_STOP_REL_TOL = 0.3  # 재계획 중 cost 개선율이 30% 미만이면 n_iter 다 안 돌고 바로 멈춤

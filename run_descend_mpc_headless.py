@@ -31,7 +31,7 @@ from ilqr_step_return import run_ilqr, DT_OUTER
 from view_descend_mpc import build_model_cfg, HALF_WIDTH, FOOT_SIZE_Y
 
 N_TOTAL = 400
-H = 40
+H = 20  # 2026-12-23: 40->20으로 축소해도 품질 동일 (horizon_sweep.py, view_descend_mpc.py 참고)
 REPLAN_EVERY = 10
 N_ITER_PER_REPLAN = 6
 EARLY_STOP_REL_TOL = 0.3  # 2026-12-23: 재계획 조기종료 임계값 30% (스레드풀 병렬화 후 재검증, view_descend_mpc.py 참고)
