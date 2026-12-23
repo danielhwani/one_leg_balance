@@ -8,7 +8,13 @@ view_descend_mpc.py와 동일하다.
 실행: python run_descend_mpc_headless.py
 매 틱마다 tilt을 출력하고, 끝나면 최종 결과(완주 여부/최종 tilt/최대
 tilt/걸린 시간)를 요약 출력한다.
-"""
+
+2026-12-23: 실제로 적용된 제어입력 시퀀스를 `descend_mpc_us.npz`에
+저장한다 - MPC 자체는 매 0.1초마다 수십 초씩 걸리는 재계획 때문에
+뷰어로 라이브 재생하면 "매끄럽게 조금 움직이다 뚝 멈췄다"를 반복하는
+끊김이 생기는데, 한 번 계산해서 저장해두면 `replay_descend_mpc.py`로
+그 결과만 순수 재생(물리 스텝만, 재계획 없음)해서 실제 4초 그대로
+매끄럽게 볼 수 있다."""
 import sys
 import time
 
@@ -68,6 +74,8 @@ def main():
     fell_at = None
     max_tilt = 0.0
     t0 = time.time()
+    us_applied = np.zeros((N_TOTAL, nu))
+    qpos0_save = qpos_eq1.copy()
 
     print(f"MPC 시작 (N_TOTAL={N_TOTAL}, H={H}, replan_every={REPLAN_EVERY})...")
     while t < N_TOTAL and not fallen:
@@ -97,6 +105,7 @@ def main():
         n_apply = min(REPLAN_EVERY, H_cur)
         for i in range(n_apply):
             u = us_plan[i]
+            us_applied[t + i] = u
             data.ctrl[:] = u
             for _ in range(n_sub):
                 mujoco.mj_step(model, data)
@@ -123,6 +132,10 @@ def main():
         print(f"완주: {N_TOTAL}틱 ({N_TOTAL*DT_OUTER:.1f}초), 최종 tilt={common.tilt_deg(data.qpos):.4f}도")
     print(f"최대 tilt={max_tilt:.2f}도")
     print(f"계산 시간: {elapsed:.1f}s")
+
+    save_path = r"D:\claude_test\one_leg_balance\descend_mpc_us.npy"
+    np.savez(save_path.replace(".npy", ".npz"), us=us_applied[:t], qpos0=qpos0_save, n_applied=t)
+    print(f"재생용 제어입력 저장: {save_path.replace('.npy', '.npz')} (replay_descend_mpc.py로 매끄럽게 재생 가능)")
 
 
 if __name__ == "__main__":
