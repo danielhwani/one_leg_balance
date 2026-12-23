@@ -34,7 +34,7 @@ N_TOTAL = 400
 H = 40
 REPLAN_EVERY = 10
 N_ITER_PER_REPLAN = 6
-EARLY_STOP_REL_TOL = 0.1  # 2026-12-23: 재계획 조기종료 임계값 10% (view_descend_mpc.py 참고)
+EARLY_STOP_REL_TOL = 0.3  # 2026-12-23: 재계획 조기종료 임계값 30% (스레드풀 병렬화 후 재검증, view_descend_mpc.py 참고)
 T_DESCEND_WARM = 0.1  # 2026-12-22: 1.2->0.1초로 단축해도 안정성 동일 (view_descend_mpc.py 참고)
 
 
