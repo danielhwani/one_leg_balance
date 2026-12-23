@@ -289,11 +289,19 @@ def cost_derivs_state(model, qpos_k, qvel_k, qpos_target, w_tilt, w_foot, w_vel,
     (lift_cp_gated.py)과 달리 사전에(anticipatory) 피할 가능성이 있다
     - 이게 맞는지는 실측으로 확인할 것."""
     nv = model.nv
+    # 2026-12-23: cost_of_qpos는 data.xpos/subtree_com(순수 기구학)만
+    # 읽는다 - 속도/가속도/접촉/구동 전부 필요 없는데 매번 mj_forward
+    # (충돌감지+구속조건+구동까지 포함한 전체 동역학)를 돌리고 있었다.
+    # mj_kinematics+mj_comPos(순수 위치 기구학)만으로 충분하고, MjData도
+    # 호출마다 새로 할당하지 않고 이 함수 안에서 하나만 재사용한다
+    # (qpos 말고는 아무것도 안 건드리니 재사용해도 결과는 동일).
+    _data = mujoco.MjData(model)
 
     def cost_of_qpos(qpos):
-        data = mujoco.MjData(model)
+        data = _data
         data.qpos[:] = qpos
-        mujoco.mj_forward(model, data)
+        mujoco.mj_kinematics(model, data)
+        mujoco.mj_comPos(model, data)
         qx, qy = qpos[4], qpos[5]
         tilt_term = 0.5 * w_tilt * (qx * qx + qy * qy)
         foot_h = data.xpos[foot_R_id][2]
@@ -346,18 +354,13 @@ def cost_derivs_state(model, qpos_k, qvel_k, qpos_target, w_tilt, w_foot, w_vel,
         g_q[i] = (vals_p[i] - vals_m[i]) / (2 * eps)
         qpos_p[:] = qpos_k
         qpos_m[:] = qpos_k
-    # 헤시안은 대각만(교차항 무시 - 실용적 단순화, 비용이 대부분 분리됨)
+    # 헤시안은 대각만(교차항 무시 - 실용적 단순화, 비용이 대부분 분리됨).
+    # 2026-12-23: 위 그래디언트 루프에서 이미 계산해둔 vals_p/vals_m가
+    # 바로 이 섭동점들의 비용값과 같다 - cost_of_qpos를 또 불러
+    # 똑같은 값을 다시 구하던 중복(함수 전체 시간의 ~70%를 차지하던
+    # 병목)을 없애고 재사용한다.
     for i in range(nv):
-        dq[:] = 0.0
-        dq[i] = eps
-        mujoco.mj_integratePos(model, qpos_p, dq, 1.0)
-        dq[i] = -eps
-        mujoco.mj_integratePos(model, qpos_m, dq, 1.0)
-        cp = cost_of_qpos(qpos_p)
-        cm = cost_of_qpos(qpos_m)
-        H_q[i, i] = max(0.0, (cp - 2 * c0 + cm) / (eps * eps))
-        qpos_p[:] = qpos_k
-        qpos_m[:] = qpos_k
+        H_q[i, i] = max(0.0, (vals_p[i] - 2 * c0 + vals_m[i]) / (eps * eps))
 
     l_x = np.zeros(2 * nv)
     l_xx = np.zeros((2 * nv, 2 * nv))
