@@ -34,6 +34,7 @@ N_TOTAL = 400
 H = 40
 REPLAN_EVERY = 10
 N_ITER_PER_REPLAN = 6
+EARLY_STOP_REL_TOL = 0.1  # 2026-12-23: 재계획 조기종료 임계값 10% (view_descend_mpc.py 참고)
 T_DESCEND_WARM = 0.1  # 2026-12-22: 1.2->0.1초로 단축해도 안정성 동일 (view_descend_mpc.py 참고)
 
 
@@ -100,7 +101,7 @@ def main():
             terminal_target_override=term_target,
             w_tilt=400.0, w_vel=2.0, w_ctrl=0.05,
             w_term_pos=50.0, w_term_orient=20000.0, w_term_vel=200.0,
-            w_track=5.0, verbose=False)
+            w_track=5.0, verbose=False, early_stop_rel_tol=EARLY_STOP_REL_TOL)
 
         n_apply = min(REPLAN_EVERY, H_cur)
         for i in range(n_apply):

@@ -45,6 +45,14 @@ N_TOTAL = 400   # 4초: 디센트(~1~1.5초) + 정착(~2.5~3초)
 H = 40          # 0.4초짜리 재계획 호라이즌
 REPLAN_EVERY = 10  # 0.1초마다 재계획
 N_ITER_PER_REPLAN = 6
+EARLY_STOP_REL_TOL = 0.1  # 재계획 중 cost 개선율이 10% 미만이면 n_iter 다 안 돌고 바로 멈춤
+# 2026-12-23: 재생 끊김(재계획 한 번에 수십 초) 문제를 더 줄이려고 로그를
+# 보니, 디센트 후반부(웜스타트가 이미 수렴에 가까운 구간)는 n_iter=6을 다
+# 돌려도 cost가 거의 안 줄어드는데도 매번 끝까지 돌고 있었다(순수 낭비).
+# early_stop_sweep.py로 0~30% 임계값을 스윕해보니 30%까지도 STABLE(최대
+# 5.7배 빠름)이었지만, 2초 스크리닝이라 노이즈가 있어 보수적으로 10%를
+# 전체 4초로 재검증(elapsed 463.5s->197.3s, end_tilt=0.0034->0.003도,
+# max_tilt 17.88->17.94도 - 품질 동일, 약 2.35배 추가 가속) 후 채택.
 T_DESCEND_WARM = 0.1  # 웜스타트 기준 궤적이 s=0->1로 가는 데 걸리는 시간
 # 2026-12-22(이어서): 사용자가 "발 내리는 속도가 너무 느리다"고 지적 -
 # T_DESCEND_WARM을 1.2->0.1초로 스윕해보니(mpc_descend_speed_sweep.py)
@@ -133,7 +141,7 @@ def main():
                 terminal_target_override=term_target,
                 w_tilt=400.0, w_vel=2.0, w_ctrl=0.05,
                 w_term_pos=50.0, w_term_orient=20000.0, w_term_vel=200.0,
-                w_track=5.0, verbose=False)
+                w_track=5.0, verbose=False, early_stop_rel_tol=EARLY_STOP_REL_TOL)
 
             n_apply = min(REPLAN_EVERY, H_cur)
             for i in range(n_apply):

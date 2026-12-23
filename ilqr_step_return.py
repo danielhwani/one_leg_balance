@@ -438,7 +438,7 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
              qpos_track_traj_override=None, terminal_target_override=None, foot_ramp_frac=0.6,
              w_foot_fwd=0.0, foot_fwd_target=None, w_hip_fwd=0.0, hip_fwd_target=None,
              w_lock=0.0, lock_joint_names=None, lock_limit_deg=3.0,
-             w_com=0.0, com_margin_frac=0.8):
+             w_com=0.0, com_margin_frac=0.8, early_stop_rel_tol=0.0):
     if model is None:
         model = build_model()
     nv, nu = model.nv, model.nu
@@ -660,6 +660,17 @@ def run_ilqr(N=250, n_iter=15, w_tilt=400.0, w_foot=3000.0, w_vel=2.0, w_ctrl=0.
             print(f"iter {it}: cost={best_cost:.4f} {'(수용)' if accepted else '(개선 실패)'} mu={mu:.3g}")
         if not accepted and mu >= MU_MAX:
             break
+        if early_stop_rel_tol > 0.0:
+            prev_cost = cost_hist[-2]
+            rel_improve = (prev_cost - best_cost) / prev_cost if prev_cost > 1e-9 else 0.0
+            if rel_improve < early_stop_rel_tol:
+                # MPC 재계획에서 웜스타트가 이미 수렴에 가까운 구간(특히 디센트
+                # 후반부)은 n_iter를 다 채워도 cost가 거의 안 줄어드는데, 그래도
+                # 매번 n_iter번 전부 도는 건 순수 낭비 - 개선율이 임계값 밑이면
+                # 더 돌아도 의미 없다고 보고 즉시 멈춘다(2026-12-23).
+                if verbose:
+                    print(f"iter {it}: 개선율 {rel_improve*100:.3f}% < 임계값({early_stop_rel_tol*100:.2f}%) -> 조기 종료")
+                break
 
     return us, qpos_traj, qvel_traj, cost_hist, model, qpos_eq0, qvel_eq0
 
