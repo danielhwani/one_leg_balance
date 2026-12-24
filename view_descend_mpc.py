@@ -82,13 +82,24 @@ T_DESCEND_WARM = 0.1  # 웜스타트 기준 궤적이 s=0->1로 가는 데 걸�
 # 2~8도대에서 안 가라앉아 채택하지 않음.
 HALF_WIDTH = 0.20
 FOOT_SIZE_Y = 0.16
+# 2026-12-24: 외란(push) 테스트에서 한발서기 초반(t=0) +Y(지지발쪽으로
+# 더 기우는 방향) 측방 push 생존 한계가 10N/15N(생존/쓰러짐)으로 매우
+# 낮았다 - 원인 추적 결과 스윙발(foot_R) 착지(두 번째 지지점 생성)가
+# tick23(0.23s)에야 일어나서 그 전까지는 사실상 외발 지지뿐이었다.
+# w_track(추종비용 가중치)을 5->80까지 올려도 착지 시점은 전혀 안
+# 당겨져서(비용 문제가 아니라 물리적 한계) 다리 액추에이터 kp/kv
+# 자체를 스윕(kp_kv_landing_sweep.py): 3.0->8.0에서 착지가 tick23->19로
+# 당겨지면서 품질은 그대로(end_tilt 0.0026->0.0023도) - 그 결과 +Y push
+# 생존 한계가 10N/15N -> 25N/30N(생존/쓰러짐)으로 2배 이상 좋아짐
+# (push_test_kp8.py). 12.0/20.0은 오히려 착지가 늦어져(비단조) 8.0을 채택.
+LEG_KP_SCALE = 8.0
 
 
 def build_model_cfg():
     model = common.load_model()
     widen_pelvis(model, HALF_WIDTH)
     set_feet(model, 0.28, FOOT_SIZE_Y, 0.0)
-    scale_kp_kv(model, LEG_ACTUATORS, 3.0)
+    scale_kp_kv(model, LEG_ACTUATORS, LEG_KP_SCALE)
     model.opt.timestep = 0.0005
     return model
 
