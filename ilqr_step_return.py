@@ -225,7 +225,15 @@ def linearize_outer_step(model, qpos_k, qvel_k, u_k):
       A_outer = A_19 @ A_18 @ ... @ A_0
       B_outer = A_19@...@A_1@B_0 + ... + A_19@B_18 + B_19
     (제어 u_k가 20개 서브스텝 내내 동일하게 유지된다는 전제, 실제로도
-    그렇게 적용한다 - rollout()과 정확히 같은 조건)."""
+    그렇게 적용한다 - rollout()과 정확히 같은 조건).
+
+    centered FD(mjd_transitionFD 4번째 인자) vs one-sided: 2026-12-23
+    early-stop 도입 이전에는 "one-sided가 호출당 ~2배 빠르지만 수렴에
+    ~2배 iteration이 더 필요해서 순이득 없음"이었다(14b82e4). early-stop이
+    생긴 지금 재검증(2026-12-24, full 4s 기준)하니 avg_iter_used가 거의
+    그대로(1.60->1.57/6, 조기종료가 어차피 비슷한 지점에서 끊어버림)인
+    반면 호출당 시간만 줄어 11.8s->9.5s(1.24배), 품질도 동일(STABLE,
+    end_tilt 0.0031->0.0026) - one-sided로 전환."""
     nv, nu = model.nv, model.nu
     n_sub = round(DT_OUTER / model.opt.timestep)
     data = mujoco.MjData(model)
@@ -239,7 +247,7 @@ def linearize_outer_step(model, qpos_k, qvel_k, u_k):
     for _ in range(n_sub):
         A_i = np.zeros((2 * nv, 2 * nv))
         B_i = np.zeros((2 * nv, nu))
-        mujoco.mjd_transitionFD(model, data, 1e-6, True, A_i, B_i, None, None)
+        mujoco.mjd_transitionFD(model, data, 1e-6, False, A_i, B_i, None, None)
         B_outer = A_i @ B_outer + B_i
         A_outer = A_i @ A_outer
         mujoco.mj_step(model, data)
