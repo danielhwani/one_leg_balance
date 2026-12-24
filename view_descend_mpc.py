@@ -25,6 +25,7 @@ tilt=0.005도, 최대 tilt=18.00도(착지 직후 과도상태). 이 스크립�
 """
 import sys
 import time
+import concurrent.futures
 
 import numpy as np
 import mujoco
@@ -122,60 +123,92 @@ def main():
     data.qvel[:] = np.zeros(nv)
     mujoco.mj_forward(model, data)
 
-    plan_us = us_ref[:H].copy()
+    def replan(qpos_now, qvel_now, t_start, H_use):
+        qpos_track_slice = qpos_ref_traj[t_start:t_start + H_use + 1].copy()
+        us_init = us_ref[t_start:t_start + H_use].copy()
+        if us_init.shape[0] < H_use:
+            pad_val = us_ref[min(t_start + us_init.shape[0], N_TOTAL - 1)]
+            pad = np.tile(pad_val, (H_use - us_init.shape[0], 1))
+            us_init = np.concatenate([us_init, pad], axis=0)
+        return run_ilqr(
+            N=H_use, n_iter=N_ITER_PER_REPLAN, us_init=us_init, model=model,
+            qpos_eq0=qpos_now.copy(), qvel_eq0=qvel_now.copy(),
+            lift_window=(0, 0), foot_target_h=0.0,
+            qpos_track_traj_override=qpos_track_slice,
+            terminal_target_override=qpos_eq0,
+            w_tilt=400.0, w_vel=2.0, w_ctrl=0.05,
+            w_term_pos=50.0, w_term_orient=20000.0, w_term_vel=200.0,
+            w_track=5.0, verbose=False, early_stop_rel_tol=EARLY_STOP_REL_TOL)
+
+    # 2026-12-23: 백그라운드 파이프라이닝 - "지금 구간 재생하는 동안 다음
+    # 구간을 미리 계산"해서, 재계획이 끝나길 기다리느라 화면이 멈추는 일을
+    # 없앤다. 2026-12-24에 "REPLAN_EVERY(10틱)만 쓰고 여유분으로 갈아타기"
+    # 방식을 먼저 시도했는데, 터미널 데모에서 실제로 발산 버그를 발견함
+    # (최종 tilt 0.003->18.9도): 여유분을 j틱 쓰는 동안 실제로 적용된
+    # 제어는 "옛 plan"의 것인데, 새 plan은 "새 plan 자체의 첫 j틱을 다
+    # 썼다"고 가정한 상태에서 출발하므로 둘이 어긋나고, 이 어긋남이
+    # 매 사이클 누적됨. 고쳐서 지금은 훨씬 단순하고 틀릴 수 없는 방식:
+    # 이번에 받은 plan을 "끝까지(H_cur틱 전부)" 다 쓴 뒤에만 다음 plan으로
+    # 갈아탄다 - 그래서 다음 재계획이 예측하는 상태(qpos_plan[H_cur])는
+    # "이 plan을 끝까지 다 쓰면 정확히 도달하는 상태"와 결정론적으로
+    # 일치한다(교란이 없는 한). 대신 재계획 주기가 REPLAN_EVERY(0.1초)가
+    # 아니라 H(0.2초)당 한 번이 되고, 계산이 그 안에 안 끝나면 그냥
+    # 블로킹 대기한다(원래 방식으로 자연스럽게 폴백, 틀린 결과는 없음).
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
     t = 0
     fallen = False
+    H_cur = min(H, N_TOTAL - t)
+    us_plan, qpos_plan, qvel_plan, cost_hist_mpc, _, _, _ = replan(data.qpos, data.qvel, t, H_cur)
 
-    print("뷰어 시작. 매 0.1초마다 실제 상태에서 재계획(iLQR)하므로 느리게 재생됨. 창을 닫으면 종료.")
+    n_hits = n_blocks = 0
+
+    print("뷰어 시작(백그라운드 파이프라이닝으로 재계획). 창을 닫으면 종료.")
     with mujoco.viewer.launch_passive(model, data) as viewer:
         viewer.cam.distance = 6.0
         viewer.cam.azimuth = 180
         viewer.cam.elevation = -15
         viewer.cam.lookat[:] = [0.0, 0.0, 1.2]
+
+        def step_tick(u):
+            nonlocal fallen
+            data.ctrl[:] = u
+            for _ in range(n_sub):
+                mujoco.mj_step(model, data)
+            viewer.sync()
+            time.sleep(0.01)
+            tilt = common.tilt_deg(data.qpos)
+            if tilt > 55 and not fallen:
+                print(f"  >>> 쓰러짐! t={data.time:.3f}")
+                fallen = True
+
         while viewer.is_running() and t < N_TOTAL and not fallen:
-            H_cur = min(H, N_TOTAL - t)
-            qpos_track_slice = qpos_ref_traj[t:t + H_cur + 1].copy()
-            term_target = qpos_eq0
+            t_next = t + H_cur
+            H_next = min(H, N_TOTAL - t_next)
+            pending = None
+            if H_next > 0:
+                pending = executor.submit(replan, qpos_plan[H_cur], qvel_plan[H_cur], t_next, H_next)
 
-            qpos_now = data.qpos.copy()
-            qvel_now = data.qvel.copy()
-
-            us_init = plan_us[:H_cur].copy()
-            if us_init.shape[0] < H_cur:
-                pad_val = us_ref[min(t + us_init.shape[0], N_TOTAL - 1)]
-                pad = np.tile(pad_val, (H_cur - us_init.shape[0], 1))
-                us_init = np.concatenate([us_init, pad], axis=0)
-
-            us_plan, qpos_plan, qvel_plan, cost_hist_mpc, _, _, _ = run_ilqr(
-                N=H_cur, n_iter=N_ITER_PER_REPLAN, us_init=us_init, model=model,
-                qpos_eq0=qpos_now, qvel_eq0=qvel_now,
-                lift_window=(0, 0), foot_target_h=0.0,
-                qpos_track_traj_override=qpos_track_slice,
-                terminal_target_override=term_target,
-                w_tilt=400.0, w_vel=2.0, w_ctrl=0.05,
-                w_term_pos=50.0, w_term_orient=20000.0, w_term_vel=200.0,
-                w_track=5.0, verbose=False, early_stop_rel_tol=EARLY_STOP_REL_TOL)
-
-            n_apply = min(REPLAN_EVERY, H_cur)
-            for i in range(n_apply):
-                if not viewer.is_running():
+            for i in range(H_cur):
+                if not viewer.is_running() or fallen:
                     break
-                u = us_plan[i]
-                data.ctrl[:] = u
-                for _ in range(n_sub):
-                    mujoco.mj_step(model, data)
-                viewer.sync()
-                time.sleep(0.01)
-                tilt = common.tilt_deg(data.qpos)
-                if tilt > 55 and not fallen:
-                    print(f"  >>> 쓰러짐! t={data.time:.3f}")
-                    fallen = True
-                    break
+                step_tick(us_plan[i])
+            t = t_next
+            if fallen or not viewer.is_running() or pending is None:
+                break
 
-            plan_us = us_plan[n_apply:]
-            t += n_apply
+            was_hit = pending.done()
+            if was_hit:
+                n_hits += 1
+            else:
+                n_blocks += 1
+            us_plan, qpos_plan, qvel_plan, cost_hist_mpc, _, _, _ = pending.result()
+            H_cur = H_next
             print(f"t={t}/{N_TOTAL} ({t*DT_OUTER:.2f}s) tilt={common.tilt_deg(data.qpos):.2f}도 "
-                  f"(replan cost {cost_hist_mpc[0]:.2f}->{cost_hist_mpc[-1]:.2f})")
+                  f"(replan cost {cost_hist_mpc[0]:.2f}->{cost_hist_mpc[-1]:.2f}, "
+                  f"{'끊김없음' if was_hit else '블로킹대기'})")
+
+        print(f"\n파이프라인 통계: 끊김없이바로적중={n_hits} 블로킹대기(끊김)={n_blocks}")
 
         if not fallen and t >= N_TOTAL:
             print(f"\n성공! 전체 {N_TOTAL}틱({N_TOTAL*DT_OUTER:.1f}초) 완주, 최종 tilt={common.tilt_deg(data.qpos):.3f}도")
